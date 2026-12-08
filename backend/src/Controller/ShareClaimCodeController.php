@@ -52,7 +52,8 @@ final class ShareClaimCodeController extends AbstractController
      * "what have I given away?" wants one answer, and the prefix is what tells
      * a single comic from an arc at a glance.
      *
-     * Dead ones stay in the list until the cleanup removes them a month after
+     * Every code that still works is listed, so all of them can be withdrawn.
+     * The newest dead ones stay too until the cleanup removes them a month after
      * they expire, because "how many people took that one up?" is a question
      * the owner asks after a code has stopped working, not while it still does.
      */
@@ -131,7 +132,7 @@ final class ShareClaimCodeController extends AbstractController
         $user = $this->requireUser();
 
         $data = \App\Http\JsonRequestDecoder::decode($request);
-        $code = is_array($data) ? ($data['code'] ?? null) : null;
+        $code = $data['code'] ?? null;
 
         if (!is_string($code)) {
             return $this->json(['message' => 'A sharing code is required.'], Response::HTTP_BAD_REQUEST);
@@ -145,10 +146,6 @@ final class ShareClaimCodeController extends AbstractController
         $user = $this->requireUser();
 
         $data = \App\Http\JsonRequestDecoder::decode($request);
-        if (!is_array($data)) {
-            return $this->json(['message' => 'Invalid request body.'], Response::HTTP_BAD_REQUEST);
-        }
-
         $rawComicIds = $data['comicIds'] ?? null;
         if (!is_array($rawComicIds) || $rawComicIds === []) {
             return $this->json(['message' => 'Select at least one comic to share.'], Response::HTTP_BAD_REQUEST);

@@ -32,8 +32,14 @@ export default [
       "src/components/ThemeProvider.jsx",
       "src/components/ads/AdSenseProvider.jsx",
       "src/components/config/PublicConfigProvider.jsx",
+      "src/components/consent/ConsentProvider.jsx",
       "src/hooks/**/*.{js,jsx}",
     ],
     rules: { "react-refresh/only-export-components": "off" },
+  },
+  {
+    files: ["src/**/*.{js,jsx,mjs}"],
+    ignores: ["src/**/*.test.{js,jsx,mjs}"],
+    rules: { complexity: ["error", 15] },
   },
 ];

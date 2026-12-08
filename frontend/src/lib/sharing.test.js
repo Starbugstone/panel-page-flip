@@ -9,8 +9,6 @@ import {
   SHARE_STATUS,
   SHARING_CODE_COPY,
   SHARING_PAGE_RESPONSIBILITY_REMINDER,
-  buildInvitationRequest,
-  canSendInvitation,
   describeNotification,
   formatShareCode,
   isValidShareCode,
@@ -26,11 +24,9 @@ import {
   describeDeadShareCleanup,
   describeReceivedShare,
   describeShareImpactOfDeletion,
-  groupReceivedShares,
   isValidShareEmail,
   requiresAdultConfirmation,
   shareDisplayTitle,
-  summariseRecipients,
   tombstoneExplanation,
 } from "./sharing";
 
@@ -105,64 +101,6 @@ describe("describeReceivedShare", () => {
   it("uses the same neutral explanation for quarantined content", () => {
     expect(describeReceivedShare(share({ contentQuarantined: true })))
       .toContain("temporarily restricted by the service administrator");
-  });
-});
-
-describe("groupReceivedShares", () => {
-  it("routes each share to exactly one group", () => {
-    const shares = [
-      share({ id: 1, status: SHARE_STATUS.PENDING }),
-      share({ id: 2, status: SHARE_STATUS.ACCEPTED }),
-      share({ id: 3, status: SHARE_STATUS.REVOKED, isDead: true }),
-      share({ id: 4, status: SHARE_STATUS.ACCEPTED, isTombstoned: true, isDead: true }),
-    ];
-
-    const { invitations, collection, dead } = groupReceivedShares(shares);
-
-    expect(invitations.map((s) => s.id)).toEqual([1]);
-    expect(collection.map((s) => s.id)).toEqual([2]);
-    expect(dead.map((s) => s.id)).toEqual([3, 4]);
-  });
-
-  it("treats deadness as the server reports it, whatever the status says", () => {
-    // A tombstoned share keeps status "accepted"; classifying on status alone
-    // would put an unreadable comic back in the collection.
-    const { collection, dead } = groupReceivedShares([
-      share({ id: 9, status: SHARE_STATUS.ACCEPTED, isTombstoned: true, isDead: true }),
-    ]);
-
-    expect(collection).toHaveLength(0);
-    expect(dead).toHaveLength(1);
-  });
-
-  it("handles no shares at all", () => {
-    expect(groupReceivedShares()).toEqual({ invitations: [], collection: [], dead: [] });
-  });
-});
-
-describe("summariseRecipients", () => {
-  it("counts every state and the total", () => {
-    const counts = summariseRecipients([
-      { status: SHARE_STATUS.ACCEPTED },
-      { status: SHARE_STATUS.ACCEPTED },
-      { status: SHARE_STATUS.PENDING },
-      { status: SHARE_STATUS.DECLINED },
-    ]);
-
-    expect(counts).toEqual({
-      accepted: 2,
-      pending: 1,
-      declined: 1,
-      revoked: 0,
-      total: 4,
-    });
-  });
-
-  it("ignores a status it does not know without losing it from the total", () => {
-    const counts = summariseRecipients([{ status: "something_else" }]);
-
-    expect(counts.total).toBe(1);
-    expect(counts.accepted).toBe(0);
   });
 });
 
@@ -250,51 +188,6 @@ describe("the sender responsibility acknowledgement", () => {
     expect(SHARING_PAGE_RESPONSIBILITY_REMINDER)
       .toContain("You are responsible for the content you share");
     expect(SHARING_PAGE_RESPONSIBILITY_REMINDER).toContain("marking explicit material correctly");
-  });
-});
-
-describe("canSendInvitation", () => {
-  it("needs both a valid address and the acknowledgement", () => {
-    expect(canSendInvitation({ email: "jane@example.com", responsibilityAccepted: true })).toBe(true);
-  });
-
-  it("refuses a valid address without the acknowledgement", () => {
-    // The whole point of the tick box: a well-formed address is not consent.
-    expect(canSendInvitation({ email: "jane@example.com", responsibilityAccepted: false })).toBe(false);
-    expect(canSendInvitation({ email: "jane@example.com" })).toBe(false);
-  });
-
-  it("refuses an acknowledgement without a valid address", () => {
-    expect(canSendInvitation({ email: "jane@", responsibilityAccepted: true })).toBe(false);
-    expect(canSendInvitation({ email: "", responsibilityAccepted: true })).toBe(false);
-  });
-
-  it("treats anything other than a literal true as unacknowledged", () => {
-    expect(canSendInvitation({ email: "jane@example.com", responsibilityAccepted: "true" })).toBe(false);
-    expect(canSendInvitation({ email: "jane@example.com", responsibilityAccepted: 1 })).toBe(false);
-  });
-});
-
-describe("buildInvitationRequest", () => {
-  it("sends the trimmed address and the acknowledgement", () => {
-    expect(buildInvitationRequest({ email: "  jane@example.com ", responsibilityAccepted: true }))
-      .toEqual({ email: "jane@example.com", senderResponsibilityAccepted: true });
-  });
-
-  it("never claims an acknowledgement that was not given", () => {
-    expect(buildInvitationRequest({ email: "jane@example.com" }).senderResponsibilityAccepted)
-      .toBe(false);
-    expect(
-      buildInvitationRequest({ email: "jane@example.com", responsibilityAccepted: "yes" })
-        .senderResponsibilityAccepted
-    ).toBe(false);
-  });
-
-  it("carries no timestamp of its own", () => {
-    // Both acknowledgement timestamps are the server's. A client that sent one
-    // would be writing its own audit trail.
-    expect(Object.keys(buildInvitationRequest({ email: "jane@example.com", responsibilityAccepted: true })))
-      .toEqual(["email", "senderResponsibilityAccepted"]);
   });
 });
 

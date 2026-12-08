@@ -36,6 +36,7 @@ const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
 const indexable = manifest.indexable?.map((route) => route.path) ?? [];
 const noindex = manifest.noindex ?? [];
 const patterns = manifest.noindexPatterns ?? [];
+const googleFree = manifest.googleFree ?? [];
 
 const allExact = [...indexable, ...noindex];
 if (!indexable.includes("/")) throw new Error("The frontend route manifest must include the landing page.");
@@ -43,6 +44,17 @@ if (new Set(allExact).size !== allExact.length) throw new Error("Frontend routes
 for (const path of allExact) {
   if (typeof path !== "string" || !path.startsWith("/") || path.includes("?")) {
     throw new Error(`Invalid frontend route: ${JSON.stringify(path)}`);
+  }
+}
+// Indexable specifically, not merely known: only those get a `location =` block
+// of their own below, and that block is the one place the strict header set is
+// applied. A Google-free route listed under `noindex` would fall into the shared
+// noindex location and be served the Google-capable policy without a word.
+for (const path of googleFree) {
+  if (!indexable.includes(path)) {
+    throw new Error(
+      `Google-free route must be an indexable frontend route with a location of its own: ${JSON.stringify(path)}`,
+    );
   }
 }
 for (const pattern of patterns) {
@@ -65,6 +77,9 @@ const noindexAlternation = [exactAlternation(noindex), ...patterns.map(stripAnch
 
 const canonicalSource = `<link rel="canonical" href="${appUrl}/" />`;
 const openGraphSource = `<meta property="og:url" content="${appUrl}/" />`;
+// A location with any sub_filter stops inheriting the server-level nonce
+// filter, so canonical rewrites must repeat it or CSP blocks the SPA entry.
+const nonceSubFilter = `sub_filter '<script ' '<script nonce="$request_id" ';`;
 const indexHtml = readFileSync(indexHtmlPath, "utf8").replaceAll("__APP_URL__", appUrl);
 for (const source of [canonicalSource, openGraphSource]) {
   if (!indexHtml.includes(source)) {
@@ -75,11 +90,37 @@ for (const source of [canonicalSource, openGraphSource]) {
   }
 }
 
-const indexableLocations = indexable.filter((path) => path !== "/").map((path) => `location = ${path} {
-    sub_filter_once off;
-    sub_filter '${canonicalSource}' '<link rel="canonical" href="${appUrl}${path}" />';
-    sub_filter '${openGraphSource}' '<meta property="og:url" content="${appUrl}${path}" />';
-    try_files /index.html =404;
+// A Google-free route gets the strict header set and, deliberately, no nonce
+// filter: the nonce is what would let a trusted module pull descendants in
+// under strict-dynamic, and these pages must pull in none. Because the location
+// then declares an add_header of its own, it must include the whole header set
+// rather than inheriting the server block's.
+const indexableLocation = (path) => {
+  const lines = ["sub_filter_once off;"];
+  if (googleFree.includes(path)) {
+    lines.unshift("include /etc/nginx/snippets/security-headers-google-free.conf;");
+  } else {
+    lines.push(nonceSubFilter);
+  }
+  lines.push(
+    `sub_filter '${canonicalSource}' '<link rel="canonical" href="${appUrl}${path}" />';`,
+    `sub_filter '${openGraphSource}' '<meta property="og:url" content="${appUrl}${path}" />';`,
+    "try_files /index.html =404;",
+  );
+
+  return `location = ${path} {\n${lines.map((line) => `    ${line}`).join("\n")}\n}`;
+};
+
+const indexableLocations = indexable.filter((path) => path !== "/").map(indexableLocation).join("\n\n");
+
+// Exact canonical locations win first. React Router also accepts case changes
+// and trailing slashes; redirect those aliases before the generic 404 shell
+// can give a legal page the Google-capable policy.
+const googleFreeAliases = googleFree.map((path) => `location ~* ^${escapeRegex(path)}/*$ {
+    include /etc/nginx/snippets/security-headers-google-free.conf;
+    # Preserve the browser's public scheme and port behind a reverse proxy.
+    absolute_redirect off;
+    return 308 ${path}$is_args$args;
 }`).join("\n\n");
 
 const noindexBlock = noindexAlternation
@@ -110,6 +151,7 @@ location = / {
 }
 
 ${indexableLocations}
+${googleFreeAliases}
 ${indexableLocations ? "\n" : ""}${noindexBlock}${noindexBlock ? "\n" : ""}${notFoundBlock}`;
 
 if (outputPath) {
@@ -120,7 +162,8 @@ if (outputPath) {
   // redirect keeps `npm run check:routes` working on Windows too.
   console.log(
     `Frontend route manifest is valid: ${indexable.length} indexable, `
-    + `${noindex.length} noindex, ${patterns.length} noindex patterns.`,
+    + `${noindex.length} noindex, ${patterns.length} noindex patterns, `
+    + `${googleFree.length} Google-free.`,
   );
 } else {
   process.stdout.write(output);

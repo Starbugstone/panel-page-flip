@@ -19,8 +19,8 @@ class FrontendController extends AbstractController
         private readonly FrontendRouteRegistry $routes,
         private readonly PublicUrl $publicUrl,
         private readonly ContentSecurityPolicy $contentSecurityPolicy,
-        #[Autowire('%frontend_index_file%')]
-        private readonly string $frontendIndexFile,
+        #[Autowire('%kernel.project_dir%')]
+        private readonly string $projectDir,
     ) {
     }
 
@@ -32,13 +32,19 @@ class FrontendController extends AbstractController
     public function index(string $reactRouting = ''): Response
     {
         // Return the index.html file that loads the React app
-        if (!file_exists($this->frontendIndexFile)) {
+        $indexFile = $this->projectDir.'/public/index.html';
+
+        if (!is_file($indexFile) || !is_readable($indexFile)) {
             throw $this->createNotFoundException('Frontend application not found');
         }
 
-        $content = file_get_contents($this->frontendIndexFile);
+        $content = @file_get_contents($indexFile);
+        if ($content === false) {
+            throw $this->createNotFoundException('Frontend application not found');
+        }
         
         $path = $reactRouting === '' ? '/' : '/'.ltrim($reactRouting, '/');
+        $path = $this->routes->canonicalPath($path);
         $isKnownRoute = $this->routes->isKnown($path);
         $status = $isKnownRoute ? Response::HTTP_OK : Response::HTTP_NOT_FOUND;
         $headers = ['Content-Type' => 'text/html'];
@@ -91,12 +97,17 @@ class FrontendController extends AbstractController
             $content = str_replace('</head>', "    ".implode("\n    ", $missingTags)."\n  </head>", $content);
         }
 
+        // Path-aware, so the legal-policy routes keep the tight non-Google
+        // policy even on an installation that has AdSense or Analytics on. The
+        // shell is not nonced there either: a nonce is what lets a trusted
+        // module pull in descendants under strict-dynamic, and those pages are
+        // required to pull in none.
         $nonce = null;
-        if ($this->contentSecurityPolicy->googleScriptsEnabled()) {
+        if ($this->contentSecurityPolicy->googleScriptsEnabledFor($path)) {
             $nonce = $this->contentSecurityPolicy->nonce();
             $content = $this->contentSecurityPolicy->nonceScripts($content, $nonce);
         }
-        $headers['Content-Security-Policy'] = $this->contentSecurityPolicy->header($nonce);
+        $headers['Content-Security-Policy'] = $this->contentSecurityPolicy->header($nonce, $path);
 
         return new Response($content, $status, $headers);
     }

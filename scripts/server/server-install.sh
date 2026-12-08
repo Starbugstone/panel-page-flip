@@ -24,7 +24,6 @@ set -euo pipefail
 : "${APP_DIR:?APP_DIR must be set (e.g. /var/www/comics)}"
 WEB_USER="${WEB_USER:-www-data}"
 WEB_GROUP="${WEB_GROUP:-$WEB_USER}"
-DEPLOY_ENVIRONMENT="${DEPLOY_ENVIRONMENT:-production}"
 
 log()  { printf "\033[1;36m[install]\033[0m %s\n" "$*"; }
 warn() { printf "\033[1;33m[warn]\033[0m    %s\n" "$*"; }
@@ -52,8 +51,12 @@ esac
 # Required PHP extensions for Symfony 6.4 + this project.
 # zip reads CBZ and zlib reads PDF; those two formats are the ones the
 # application promises on every host, so neither is optional.
-for ext in pdo_mysql intl mbstring zip zlib xsl gd opcache; do
-    php -m | grep -qi "^${ext}$" || fail "PHP extension '$ext' not loaded."
+# OPcache registers itself as "Zend OPcache"; neither php -m nor extension_loaded
+# knows it as plain "opcache".
+for ext in pdo_mysql intl mbstring zip zlib xsl gd "Zend OPcache"; do
+    # Single quotes on purpose: this is PHP source, not a shell expansion.
+    # shellcheck disable=SC2016
+    php -r 'exit(extension_loaded($argv[1]) ? 0 : 1);' -- "$ext" || fail "PHP extension '$ext' not loaded."
 done
 
 # GD being loaded is not the same as GD being useful. A build without JPEG
@@ -82,27 +85,10 @@ fi
 # =============================================================================
 [ -d "$APP_DIR/backend" ] || fail "$APP_DIR/backend missing — clone the repo first."
 
-case "$DEPLOY_ENVIRONMENT" in
-    staging|production) ;;
-    *) fail "DEPLOY_ENVIRONMENT must be staging or production." ;;
-esac
-
-IDENTITY_FILE="$APP_DIR/.panel-page-flip-environment"
-if [ -f "$IDENTITY_FILE" ]; then
-    [ "$(tr -d '\r\n' < "$IDENTITY_FILE")" = "$DEPLOY_ENVIRONMENT" ] \
-        || fail "$IDENTITY_FILE already binds this checkout to a different environment."
-else
-    printf '%s\n' "$DEPLOY_ENVIRONMENT" > "$IDENTITY_FILE"
-    chmod 600 "$IDENTITY_FILE"
-fi
-
 cd "$APP_DIR"
 
 mkdir -p backend/var/cache backend/var/log backend/var/page-cache
 mkdir -p backend/public/uploads
-if [ ! -f backend/public/.htaccess ]; then
-    cp scripts/deploy/htaccess.dist backend/public/.htaccess
-fi
 
 # =============================================================================
 # Bootstrap the editable, server-local production environment
@@ -121,10 +107,24 @@ DATABASE_URL="mysql://USER:PASSWORD@127.0.0.1:3306/cbz_reader?serverVersion=8.0.
 CORS_ALLOW_ORIGIN=^https://comics\.yourdomain\.com$
 APP_URL=https://comics.yourdomain.com
 
+PRIVACY_OPERATOR="Panel Page Flip site operator"
+PRIVACY_EMAIL=privacy@yourdomain.com
+LEGAL_EMAIL=legal@yourdomain.com
+CONTENT_REPORT_RETENTION_DAYS=730
+
+# Brute-force protection on the login endpoint. Set to 0 only on a developer's
+# own machine, never on anything reachable from the internet.
+LOGIN_RATE_LIMIT_ENABLED=1
+
 # Optional Managed Turnstile widget for the APP_URL hostname.
 TURNSTILE_ENABLED=false
 TURNSTILE_SITE_KEY=
 TURNSTILE_SECRET_KEY=
+
+# Optional Google social sign-in. Register APP_URL +
+# /api/auth/oauth/google/callback and set both values to enable it.
+OAUTH_GOOGLE_CLIENT_ID=
+OAUTH_GOOGLE_CLIENT_SECRET=
 
 MAILER_DSN=smtp://user:pass@smtp.yourdomain.com:587
 MAILER_TRANSPORT=smtp
@@ -146,11 +146,6 @@ DROPBOX_RATE_LIMIT=60
 # Token used by /_post-deploy.php (only relevant if you ALSO expose that endpoint).
 DEPLOY_TOKEN=REPLACE_WITH_openssl_rand_-hex_32
 EOF
-    if [ "$DEPLOY_ENVIRONMENT" = "staging" ]; then
-        sed -i 's#^MAILER_DSN=.*#MAILER_DSN=null://null#' "$ENV_FILE"
-        printf '\nADSENSE_ENABLED=false\nSTAGING_ISOLATION_CONFIRMED=0\n' >> "$ENV_FILE"
-        printf '# Change the isolation confirmation to 1 only after completing docs/continuous-deployment.md.\n' >> "$ENV_FILE"
-    fi
     chmod 600 "$ENV_FILE"
     cat <<MSG
 
@@ -171,14 +166,21 @@ fi
 # =============================================================================
 # First build
 # =============================================================================
+# server-deploy.sh needs the public URL to build the frontend. The operator has
+# just written it into the env file, so asking again on the command line would
+# only stop the install a second time.
+if [ -z "${APP_URL:-}" ] && [ -f "$ENV_FILE" ]; then
+    APP_URL="$(sed -n 's/^APP_URL=//p' "$ENV_FILE" | tail -n 1 | tr -d '\r"'"'"'')"
+fi
+
 log "Running first build via server-deploy.sh"
-deploy_script="$APP_DIR/scripts/server/server-deploy.sh"
-APP_DIR="$APP_DIR" \
-DEPLOY_ENVIRONMENT="$DEPLOY_ENVIRONMENT" \
-WEB_USER="$WEB_USER" \
-WEB_GROUP="$WEB_GROUP" \
-BACKUP_COMMAND=true \
-"$deploy_script"
+env \
+    APP_DIR="$APP_DIR" \
+    APP_URL="${APP_URL:-}" \
+    WEB_USER="$WEB_USER" \
+    WEB_GROUP="$WEB_GROUP" \
+    BACKUP_COMMAND=true \
+    "$APP_DIR/scripts/server/server-deploy.sh"
 
 # =============================================================================
 # Next steps
@@ -192,7 +194,7 @@ Next steps (do them once):
 
 1. Web server config
    - Nginx example: see SSH-deploy.md section 6.
-   - Apache: drop scripts/deploy/htaccess.dist into backend/public/.htaccess.
+   - Apache: every deploy installs scripts/deploy/htaccess.dist as backend/public/.htaccess.
    - Document root must be: $APP_DIR/backend/public
 
 2. SSL certificate
@@ -208,10 +210,11 @@ Next steps (do them once):
 
 5. REQUIRED: schedule the retention jobs — crontab -e as the deploy user.
    Nothing runs these on its own. The retention periods in .env.local are
-   policy only; without these three the instance keeps everything for ever.
+   policy only; without these four the instance keeps everything for ever.
 
    0  3 * * * cd $APP_DIR/backend && php bin/console app:cleanup-personal-data --env=prod >>/var/log/comics-cleanup.log 2>&1
    5  3 * * * cd $APP_DIR/backend && php bin/console app:cleanup-expired-shares --env=prod >>/var/log/comics-cleanup.log 2>&1
+   10 3 * * * cd $APP_DIR/backend && php bin/console app:cleanup-content-reports --env=prod >>/var/log/comics-cleanup.log 2>&1
    15 3 * * * cd $APP_DIR/backend && php bin/console app:cleanup-logs --env=prod >>/var/log/comics-cleanup.log 2>&1
 
    See SSH-deploy.md section 7 for what each one removes and how to check the

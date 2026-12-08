@@ -9,9 +9,13 @@ use App\Enum\ComicSourceType;
 use App\Service\ComicFormatService;
 use App\Service\ComicSerializer;
 use App\Service\ComicService;
+use App\Service\ComicUploadRejectedException;
 use App\Service\ComicUploadFilenameValidator;
+use App\Service\ComicUploadStagingService;
 use App\Service\LibraryFolderService;
-use Doctrine\ORM\EntityManagerInterface;
+use App\Service\StagedUploadRefusedException;
+use App\Service\StorageQuotaBusyException;
+use App\Service\StorageQuotaExceededException;
 use Psr\Log\LoggerInterface;
 use Symfony\Bundle\FrameworkBundle\Controller\AbstractController;
 use Symfony\Component\HttpFoundation\File\UploadedFile;
@@ -38,8 +42,6 @@ class ComicUploadController extends AbstractController
 
     private const FILE_ID_REGEX = '/^[A-Za-z0-9\-]{8,64}$/';
 
-    private string $tempUploadDir;
-
     public function __construct(
         private readonly LoggerInterface $logger,
         private readonly int $uploadMaxChunkBytes,
@@ -47,72 +49,141 @@ class ComicUploadController extends AbstractController
         private readonly int $uploadMaxTotalChunks,
         private readonly ComicUploadFilenameValidator $uploadFilenameValidator,
         private readonly ComicFormatService $comicFormatService,
-        private readonly ComicSerializer $comicSerializer
+        private readonly ComicSerializer $comicSerializer,
+        private readonly ComicUploadStagingService $staging
     ) {
-        $this->tempUploadDir = sys_get_temp_dir() . '/comic_uploads';
     }
 
-    /**
-     * Chunk staging lives under the system temp dir; create it lazily so a
-     * filesystem write does not happen on every request that touches this
-     * controller.
-     */
-    private function ensureTempUploadDir(string $directory): void
+    /** @param array<string, mixed> $metadata */
+    private function writeUploadMetadata(string $path, array $metadata): void
     {
-        if (!is_dir($directory) && !mkdir($directory, 0775, true) && !is_dir($directory)) {
-            throw new \RuntimeException('Failed to create the upload staging directory.');
+        $encoded = json_encode($metadata, JSON_THROW_ON_ERROR);
+        if (file_put_contents($path, $encoded) === false) {
+            throw new \RuntimeException('Failed to write upload metadata.');
         }
     }
 
-    /**
-     * Take the exclusive lock for one staged upload.
-     *
-     * A dedicated lock file rather than metadata.json itself: the metadata is
-     * rewritten with file_put_contents, which truncates, and a lock held on a
-     * handle to a file being replaced under it protects nothing.
-     *
-     * Blocking, not LOCK_NB. The chunks of one upload are meant to be admitted
-     * one at a time, so a request that arrives mid-write should wait its turn
-     * rather than be told to try again.
-     *
-     * @return resource
-     */
-    private function acquireUploadLock(string $userChunkDir)
+    private function safeFileId(mixed $fileId): string
     {
-        $handle = fopen($userChunkDir . '/.chunk.lock', 'c');
-        if ($handle === false) {
-            throw new \RuntimeException('Failed to open the upload lock.');
-        }
-
-        if (!flock($handle, LOCK_EX)) {
-            fclose($handle);
-
-            throw new \RuntimeException('Failed to acquire the upload lock.');
-        }
-
-        return $handle;
-    }
-
-    /** @param resource $handle */
-    private function releaseUploadLock($handle): void
-    {
-        flock($handle, LOCK_UN);
-        fclose($handle);
-    }
-
-    private function assertSafeFileId(string $fileId): void
-    {
-        if (!preg_match(self::FILE_ID_REGEX, $fileId)) {
+        if (!is_string($fileId) || !preg_match(self::FILE_ID_REGEX, $fileId)) {
             throw new BadRequestHttpException('Invalid fileId.');
         }
+
+        return $fileId;
+    }
+
+    #[Route('', name: 'create', methods: ['POST'])]
+    public function create(
+        Request $request,
+        ComicService $comicService,
+        LibraryFolderService $folderService
+    ): JsonResponse {
+        $user = $this->requireUser();
+        $comicFile = $request->files->get('file');
+        if (!$comicFile instanceof UploadedFile) {
+            return $this->json(['message' => 'No file uploaded'], Response::HTTP_BAD_REQUEST);
+        }
+
+        $form = $request->request->all();
+        try {
+            $title = $this->formString($form, 'title');
+            $author = $this->formString($form, 'author');
+            $publisher = $this->formString($form, 'publisher');
+            $description = $this->formString($form, 'description');
+            $tags = $this->tags($this->formString($form, 'tags'));
+            $folder = $this->formString($form, 'folderId');
+        } catch (\InvalidArgumentException $exception) {
+            return $this->json(['message' => $exception->getMessage()], Response::HTTP_BAD_REQUEST);
+        }
+
+        if ($title === null || trim($title) === '') {
+            return $this->json(['message' => 'Title is required'], Response::HTTP_BAD_REQUEST);
+        }
+
+        $folderId = null;
+        if ($folder !== null) {
+            if (!ctype_digit($folder) || (int) $folder < 1 || $folderService->findOwned($user, (int) $folder) === null) {
+                return $this->json(['message' => 'Folder not found.'], Response::HTTP_BAD_REQUEST);
+            }
+            $folderId = (int) $folder;
+        }
+
+        try {
+            $comic = $comicService->uploadComic($comicFile, $user, $title, $author, $publisher, $description, $tags);
+            $folderService->placeUploadedComic($user, $comic, $folderId);
+
+            return $this->json([
+                'message' => 'Comic uploaded successfully',
+                'comic' => ['id' => $comic->getId(), 'title' => $comic->getTitle()],
+            ], Response::HTTP_CREATED);
+        } catch (ComicUploadRejectedException $exception) {
+            $this->logger->warning('Comic upload failed.', ['user_id' => $user->getId(), 'exception' => $exception]);
+
+            return $this->json(['message' => $exception->getMessage()], Response::HTTP_BAD_REQUEST);
+        } catch (StorageQuotaExceededException $exception) {
+            $this->logger->warning('Comic upload exceeded storage quota.', ['user_id' => $user->getId(), 'exception' => $exception]);
+
+            return $this->json(['message' => 'User storage quota exceeded.'], Response::HTTP_REQUEST_ENTITY_TOO_LARGE);
+        } catch (StorageQuotaBusyException $exception) {
+            $this->logger->warning('Comic upload could not acquire the storage lock.', ['user_id' => $user->getId(), 'exception' => $exception]);
+
+            return $this->json(
+                ['message' => 'Another storage operation is already in progress. Please try again.'],
+                Response::HTTP_CONFLICT
+            );
+        } catch (\Throwable $exception) {
+            $this->logger->error('Comic upload failed because of an internal error.', [
+                'user_id' => $user->getId(),
+                'exception' => $exception,
+            ]);
+
+            return $this->json(
+                ['message' => 'Upload failed because of a server error. Please try again later.'],
+                Response::HTTP_INTERNAL_SERVER_ERROR
+            );
+        }
+    }
+
+    /**
+     * @param array<string, mixed> $form
+     */
+    private function formString(array $form, string $field): ?string
+    {
+        if (!array_key_exists($field, $form) || $form[$field] === '') {
+            return null;
+        }
+        if (!is_string($form[$field])) {
+            throw new \InvalidArgumentException(sprintf('%s must be a string.', ucfirst($field)));
+        }
+
+        return $form[$field];
+    }
+
+    /** @return list<string> */
+    private function tags(?string $encoded): array
+    {
+        if ($encoded === null) {
+            return [];
+        }
+
+        try {
+            $tags = json_decode($encoded, true, flags: JSON_THROW_ON_ERROR);
+        } catch (\JsonException) {
+            throw new \InvalidArgumentException('Tags must be a JSON array of strings.');
+        }
+        if (!is_array($tags) || !array_is_list($tags) || array_filter($tags, static fn (mixed $tag): bool => !is_string($tag)) !== []) {
+            throw new \InvalidArgumentException('Tags must be a JSON array of strings.');
+        }
+
+        return $tags;
     }
 
     /**
      * Where this upload's chunks are staged, and the metadata file beside them.
      *
      * Both handlers below need the same two paths, built from the same three
-     * parts, and the middle part comes off the request — so it is assembled
-     * once, downstream of {@see assertSafeFileId}, rather than spelled out at
+     * parts, and the last part comes off the request — so it is assembled
+     * once, downstream of {@see safeFileId}, rather than spelled out at
      * each call site where one copy could later lose the guard.
      *
      * @param string $missingMessage what to say when the directory is not
@@ -123,7 +194,7 @@ class ComicUploadController extends AbstractController
      */
     private function locateStagedUpload(User $user, string $fileId, string $missingMessage): array|JsonResponse
     {
-        $userChunkDir = $this->tempUploadDir . '/' . $user->getId() . '/' . $fileId;
+        $userChunkDir = $this->staging->uploadDirectory($user, $fileId);
         if (!file_exists($userChunkDir)) {
             return $this->json(['message' => $missingMessage], Response::HTTP_BAD_REQUEST);
         }
@@ -157,12 +228,18 @@ class ComicUploadController extends AbstractController
             if (!isset($data['fileId']) || !isset($data['filename']) || !isset($data['totalChunks'])) {
                 return $this->json(['message' => 'Missing required parameters'], Response::HTTP_BAD_REQUEST);
             }
+            if (!is_string($data['fileId'])
+                || !is_string($data['filename'])
+                || !is_int($data['totalChunks'])
+                || (array_key_exists('metadata', $data) && !is_array($data['metadata']))
+            ) {
+                return $this->json(['message' => 'Invalid upload parameter types'], Response::HTTP_BAD_REQUEST);
+            }
 
-            $fileId = (string) $data['fileId'];
-            $this->assertSafeFileId($fileId);
-            $filename = $this->assertSafeFilename((string) $data['filename']);
-            $totalChunks = (int)$data['totalChunks'];
-            $metadata = is_array($data['metadata'] ?? null) ? $data['metadata'] : [];
+            $fileId = $this->safeFileId($data['fileId']);
+            $filename = $this->assertSafeFilename($data['filename']);
+            $totalChunks = $data['totalChunks'];
+            $metadata = $data['metadata'] ?? [];
 
             // Validate the destination while the upload starts. It is checked
             // again after assembly, where a folder deleted during a long upload
@@ -184,22 +261,44 @@ class ComicUploadController extends AbstractController
             }
 
             // Create user-specific directory for chunks
-            $userChunkDir = $this->tempUploadDir . '/' . $user->getId() . '/' . $fileId;
-            $this->ensureTempUploadDir($userChunkDir);
+            $userChunkDir = $this->staging->uploadDirectory($user, $fileId);
+            $this->staging->ensureDirectory($userChunkDir);
 
-            // Save metadata
-            file_put_contents(
-                $userChunkDir . '/metadata.json',
-                json_encode([
-                    'filename' => $filename,
-                    'totalChunks' => $totalChunks,
-                    'receivedChunks' => [],
-                    'chunkSizes' => [],
-                    'metadata' => $metadata,
-                    'userId' => $user->getId(),
-                    'timestamp' => time()
-                ])
-            );
+            // Serialise initialization with chunk and completion requests. A
+            // client-generated file ID identifies one active staging area and
+            // must never be allowed to reset another request's progress.
+            $lock = $this->staging->lockUpload($userChunkDir);
+            try {
+                $metadataPath = $userChunkDir . '/metadata.json';
+                if (file_exists($metadataPath)) {
+                    return $this->json(['message' => 'Upload already initialized'], Response::HTTP_CONFLICT);
+                }
+
+                $accountLock = $this->staging->lockAccount($user);
+                try {
+                    $this->staging->admitNewUpload($user, time());
+
+                    $this->writeUploadMetadata($metadataPath, [
+                        'filename' => $filename,
+                        'totalChunks' => $totalChunks,
+                        'receivedChunks' => [],
+                        'chunkSizes' => [],
+                        'metadata' => $metadata,
+                        'userId' => $user->getId(),
+                        'timestamp' => time(),
+                    ]);
+                } finally {
+                    $accountLock->release();
+                }
+            } catch (StagedUploadRefusedException $refused) {
+                // No metadata means this request made the directory, and an empty
+                // one left behind would only wait around to be swept.
+                $this->staging->remove($userChunkDir);
+
+                return $this->json(['message' => $refused->getMessage()], $refused->status);
+            } finally {
+                $this->staging->unlockUpload($lock);
+            }
 
             return $this->json([
                 'message' => 'Upload initialized',
@@ -220,9 +319,13 @@ class ComicUploadController extends AbstractController
         $user = $this->requireUser();
 
         try {
-            $fileId = (string) $request->request->get('fileId');
-            $this->assertSafeFileId($fileId);
-            $chunkIndex = (int) $request->request->get('chunkIndex');
+            $form = $request->request->all();
+            $fileId = $this->safeFileId($form['fileId'] ?? null);
+            $chunkIndexValue = $form['chunkIndex'] ?? null;
+            if (!is_string($chunkIndexValue) || !preg_match('/^(0|[1-9][0-9]*)$/D', $chunkIndexValue)) {
+                return $this->json(['message' => 'Invalid chunk index'], Response::HTTP_BAD_REQUEST);
+            }
+            $chunkIndex = (int) $chunkIndexValue;
             $chunk = $request->files->get('chunk');
 
             if (!$chunk) {
@@ -254,10 +357,12 @@ class ComicUploadController extends AbstractController
             // staged total and lets the size limit below be walked past, and a
             // lost receivedChunks entry makes /upload/complete reject an upload
             // that did arrive in full.
-            $lock = $this->acquireUploadLock($userChunkDir);
+            $lock = $this->staging->lockUpload($userChunkDir);
 
             try {
-                $metadata = json_decode((string) file_get_contents($metadataPath), true);
+                // Checked again under the lock: a sibling chunk that was refused
+                // while this one waited takes the whole upload with it.
+                $metadata = is_file($metadataPath) ? json_decode((string) file_get_contents($metadataPath), true) : null;
                 if (!is_array($metadata)) {
                     return $this->json(['message' => 'Upload metadata not found'], Response::HTTP_BAD_REQUEST);
                 }
@@ -281,26 +386,39 @@ class ComicUploadController extends AbstractController
                 // maximum chunk count and every chunk sent at the maximum size,
                 // filling the disk with several times the permitted total, and
                 // only be rejected once the last chunk had already been written.
-                // Nothing here is charged against the user's quota either, so
-                // the files were free.
                 $stagedBytes = array_sum(array_map('intval', $metadata['chunkSizes'] ?? []));
                 $replacedBytes = (int) ($metadata['chunkSizes'][(string) $chunkIndex] ?? 0);
                 if ($stagedBytes - $replacedBytes + (int) $chunk->getSize() > $this->uploadMaxTotalBytes) {
                     return $this->json(['message' => 'File too large'], Response::HTTP_REQUEST_ENTITY_TOO_LARGE);
                 }
 
-                // Save chunk
                 $chunkPath = $userChunkDir . '/chunk_' . $chunkIndex;
-                $chunk->move(dirname($chunkPath), basename($chunkPath));
 
-                // Update metadata
-                $metadata['receivedChunks'] = $metadata['receivedChunks'] ?? [];
-                if (!in_array($chunkIndex, $metadata['receivedChunks'], true)) {
-                    $metadata['receivedChunks'][] = $chunkIndex;
+                // That limit is per file. This one is everything the account has
+                // staged, held until the chunk is on disk so that two parallel
+                // uploads cannot both spend the same room.
+                $accountLock = $this->staging->lockAccount($user);
+                try {
+                    $this->staging->admitChunk(
+                        $user,
+                        (int) $chunk->getSize(),
+                        is_file($chunkPath) ? (int) filesize($chunkPath) : 0
+                    );
+
+                    // Save chunk
+                    $chunk->move(dirname($chunkPath), basename($chunkPath));
+
+                    // Update metadata
+                    $metadata['receivedChunks'] = $metadata['receivedChunks'] ?? [];
+                    if (!in_array($chunkIndex, $metadata['receivedChunks'], true)) {
+                        $metadata['receivedChunks'][] = $chunkIndex;
+                    }
+                    $metadata['chunkSizes'] = $metadata['chunkSizes'] ?? [];
+                    $metadata['chunkSizes'][(string) $chunkIndex] = (int) filesize($chunkPath);
+                    $this->writeUploadMetadata($metadataPath, $metadata);
+                } finally {
+                    $accountLock->release();
                 }
-                $metadata['chunkSizes'] = $metadata['chunkSizes'] ?? [];
-                $metadata['chunkSizes'][(string) $chunkIndex] = (int) filesize($chunkPath);
-                file_put_contents($metadataPath, json_encode($metadata));
 
                 return $this->json([
                     'message' => 'Chunk uploaded',
@@ -308,10 +426,17 @@ class ComicUploadController extends AbstractController
                     'chunksReceived' => count($metadata['receivedChunks']),
                     'chunksTotal' => $metadata['totalChunks']
                 ]);
+            } catch (StagedUploadRefusedException $refused) {
+                // The client abandons a file at its first refused chunk and has no
+                // way to resume it. Left in place, this upload's partial bytes
+                // would count against whatever the uploader tries next.
+                $this->staging->remove($userChunkDir);
+
+                return $this->json(['message' => $refused->getMessage()], $refused->status);
             } finally {
                 // Every path out, including the rejections above, which would
                 // otherwise wedge the rest of the upload behind a held lock.
-                $this->releaseUploadLock($lock);
+                $this->staging->unlockUpload($lock);
             }
         } catch (BadRequestHttpException $e) {
             return $this->json(['message' => $e->getMessage()], Response::HTTP_BAD_REQUEST);
@@ -324,7 +449,6 @@ class ComicUploadController extends AbstractController
     #[Route('/upload/complete', name: 'upload_complete', methods: ['POST'])]
     public function completeUpload(
         Request $request,
-        EntityManagerInterface $entityManager,
         ComicService $comicService,
         LibraryFolderService $folderService
     ): JsonResponse {
@@ -337,8 +461,7 @@ class ComicUploadController extends AbstractController
                 return $this->json(['message' => 'Missing fileId parameter'], Response::HTTP_BAD_REQUEST);
             }
 
-            $fileId = (string) $data['fileId'];
-            $this->assertSafeFileId($fileId);
+            $fileId = $this->safeFileId($data['fileId']);
 
             $located = $this->locateStagedUpload($user, $fileId, 'Upload not found');
             if ($located instanceof JsonResponse) {
@@ -354,34 +477,55 @@ class ComicUploadController extends AbstractController
             // waits for every chunk before completing, so this is the case where
             // a client does not — but the staging area must be consistent
             // whatever the client does.
-            $lock = $this->acquireUploadLock($userChunkDir);
+            $lock = $this->staging->lockUpload($userChunkDir);
 
             try {
                 return $this->assembleUpload(
                     $userChunkDir,
                     $metadataPath,
                     $user,
-                    $entityManager,
                     $comicService,
                     $folderService
                 );
             } finally {
-                $this->releaseUploadLock($lock);
+                $this->staging->unlockUpload($lock);
             }
-        } catch (BadRequestHttpException $e) {
-            // Clean up if assembly has already occurred
-            if (isset($userChunkDir) && file_exists($userChunkDir)) {
-                $this->cleanupTempDirectory($userChunkDir);
-            }
+        } catch (ComicUploadRejectedException $e) {
+            $this->logger->warning('Chunked comic upload rejected.', ['user_id' => $user->getId(), 'exception' => $e]);
+            $this->cleanupFailedUpload($userChunkDir ?? null);
+
             return $this->json(['message' => $e->getMessage()], Response::HTTP_BAD_REQUEST);
-        } catch (\Exception $e) {
-            $this->logger->warning('Error completing upload.', ['user_id' => $user->getId(), 'exception' => $e]);
-            // Clean up if assembly has already occurred
-            if (isset($userChunkDir) && file_exists($userChunkDir)) {
-                $this->cleanupTempDirectory($userChunkDir);
-            }
-            return $this->json(['message' => 'Failed to complete upload'], Response::HTTP_INTERNAL_SERVER_ERROR);
+        } catch (StorageQuotaExceededException $e) {
+            $this->logger->warning('Chunked comic upload exceeded storage quota.', ['user_id' => $user->getId(), 'exception' => $e]);
+            $this->cleanupFailedUpload($userChunkDir ?? null);
+
+            return $this->json(['message' => 'User storage quota exceeded.'], Response::HTTP_REQUEST_ENTITY_TOO_LARGE);
+        } catch (StorageQuotaBusyException $e) {
+            $this->logger->warning('Chunked comic upload could not acquire the storage lock.', ['user_id' => $user->getId(), 'exception' => $e]);
+            $this->cleanupFailedUpload($userChunkDir ?? null);
+
+            return $this->json(
+                ['message' => 'Another storage operation is already in progress. Please try again.'],
+                Response::HTTP_CONFLICT
+            );
+        } catch (BadRequestHttpException $e) {
+            $this->cleanupFailedUpload($userChunkDir ?? null);
+
+            return $this->json(['message' => $e->getMessage()], Response::HTTP_BAD_REQUEST);
+        } catch (\Throwable $e) {
+            $this->logger->error('Chunked comic upload failed because of an internal error.', ['user_id' => $user->getId(), 'exception' => $e]);
+            $this->cleanupFailedUpload($userChunkDir ?? null);
+
+            return $this->json(
+                ['message' => 'Upload failed because of a server error. Please try again later.'],
+                Response::HTTP_INTERNAL_SERVER_ERROR
+            );
         }
+    }
+
+    private function cleanupFailedUpload(?string $directory): void
+    {
+        if ($directory !== null) $this->staging->remove($directory);
     }
 
     /**
@@ -391,11 +535,10 @@ class ComicUploadController extends AbstractController
         string $userChunkDir,
         string $metadataPath,
         User $user,
-        EntityManagerInterface $entityManager,
         ComicService $comicService,
         LibraryFolderService $folderService
     ): JsonResponse {
-        $metadata = json_decode((string) file_get_contents($metadataPath), true);
+        $metadata = is_file($metadataPath) ? json_decode((string) file_get_contents($metadataPath), true) : null;
         if (!is_array($metadata) || !isset($metadata['totalChunks'], $metadata['filename'])) {
             return $this->json(['message' => 'Upload metadata not found'], Response::HTTP_BAD_REQUEST);
         }
@@ -420,6 +563,10 @@ class ComicUploadController extends AbstractController
         // Friendly preflight; ComicService repeats the authoritative check
         // while holding the per-user storage lock.
         if ($comicService->wouldExceedQuota($user, $totalSize)) {
+            // The same refusal the authoritative check cleans up after. Kept, these
+            // bytes would count against the next upload for no benefit.
+            $this->staging->remove($userChunkDir);
+
             return $this->json(['message' => 'User storage quota exceeded'], Response::HTTP_REQUEST_ENTITY_TOO_LARGE);
         }
 
@@ -430,7 +577,7 @@ class ComicUploadController extends AbstractController
         $comicMetadata = is_array($metadata['metadata'] ?? null) ? $metadata['metadata'] : [];
         $title = trim((string) ($comicMetadata['title'] ?? ''));
         if ($title === '') {
-            $this->cleanupTempDirectory($userChunkDir);
+            $this->staging->remove($userChunkDir);
 
             return $this->json(['message' => 'Title is required'], Response::HTTP_BAD_REQUEST);
         }
@@ -445,6 +592,9 @@ class ComicUploadController extends AbstractController
         $extension = ComicSourceType::fromFilename($filename)->value;
         $finalFilePath = $userChunkDir . '/assembled.' . $extension;
         $finalFile = fopen($finalFilePath, 'wb');
+        if ($finalFile === false) {
+            throw new \RuntimeException('Failed to open the assembled upload for writing.');
+        }
 
         for ($i = 0; $i < $metadata['totalChunks']; $i++) {
             $chunkPath = $userChunkDir . '/chunk_' . $i;
@@ -454,7 +604,10 @@ class ComicUploadController extends AbstractController
             }
 
             $chunkData = file_get_contents($chunkPath);
-            fwrite($finalFile, $chunkData);
+            if ($chunkData === false || fwrite($finalFile, $chunkData) === false) {
+                fclose($finalFile);
+                throw new \RuntimeException('Failed to assemble an upload chunk.');
+            }
             unlink($chunkPath); // Delete chunk after combining
         }
 
@@ -464,10 +617,12 @@ class ComicUploadController extends AbstractController
         $tempFile = new UploadedFile(
             $finalFilePath,
             $filename,
-            mime_content_type($finalFilePath),
+            ComicSourceType::fromFilename($filename)->mimeType(),
             null,
             true // Test mode to avoid moving the file
         );
+
+        $this->staging->markFinalizing($userChunkDir);
 
         // Create comic in database
         $comic = $comicService->uploadComic(
@@ -487,36 +642,11 @@ class ComicUploadController extends AbstractController
         );
 
         // Clean up temp directory
-        $this->cleanupTempDirectory($userChunkDir);
+        $this->staging->remove($userChunkDir);
 
         return $this->json([
             'message' => 'Upload completed successfully',
             'comic' => $this->comicSerializer->serialize($comic, $user, false),
         ]);
-    }
-
-    /**
-     * Helper method to clean up temporary directory after upload
-     */
-    private function cleanupTempDirectory(string $directory): void
-    {
-        if (!file_exists($directory)) {
-            return;
-        }
-
-        $files = new \RecursiveIteratorIterator(
-            new \RecursiveDirectoryIterator($directory, \RecursiveDirectoryIterator::SKIP_DOTS),
-            \RecursiveIteratorIterator::CHILD_FIRST
-        );
-
-        foreach ($files as $file) {
-            if ($file->isDir()) {
-                rmdir($file->getRealPath());
-            } else {
-                unlink($file->getRealPath());
-            }
-        }
-
-        rmdir($directory);
     }
 }

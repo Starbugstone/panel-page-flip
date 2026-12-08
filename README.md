@@ -22,7 +22,7 @@ Panel Page Flip is a self-hosted web application for managing and reading CBZ, C
 - Administrator notices warning one account about their activity, a comic, or something they shared, shown on their next visit and optionally emailed — see [administrator notices](docs/administrator-notices.md)
 - Per-user storage usage against the enforced quota, visible to each account in its library sidebar and settings page as well as in the admin user list — see [storage accounting and the per-user quota](docs/storage-quota.md)
 - Optional Google AdSense, off unless an operator turns it on, confined by an allowlist to pages that render no uploaded comic content, with consent and the bulk-upload Offerwall owned by Google's supported account-side products — see [advertising, consent, and AdSense Offerwall](docs/advertising.md)
-- Optional Google Analytics 4, off unless an operator turns it on, blocked behind Google Privacy & Messaging basic consent mode and restricted to sanitized application-owned route categories — see [privacy-first Google Analytics](docs/analytics.md)
+- Optional Google Analytics 4, off unless an operator turns it on, protected by Consent Mode v2 and either the first-party analytics bar or Google Privacy & Messaging, and restricted to sanitized application-owned route categories — see [privacy-first Google Analytics](docs/analytics.md)
 - Optional Google social sign-in with safe account linking, passwordless onboarding, and provider-neutral identity storage — see [social sign-in setup and security model](docs/social-sign-in.md)
 
 ## Technology
@@ -51,12 +51,18 @@ Node.js 22 and PHP/Composer are only required when running tooling outside Docke
 ```bash
 git clone https://github.com/Starbugstone/panel-page-flip.git
 cd panel-page-flip
+scripts/dev-env.sh
 docker compose up -d --build
 docker compose exec php composer install
 docker compose exec php php bin/console doctrine:database:create --if-not-exists
 docker compose exec php php bin/console doctrine:migrations:migrate --no-interaction
 docker compose exec php php bin/console app:setup-upload-directories
 ```
+
+`scripts/dev-env.sh` writes the untracked `.env` this checkout uses: its Compose
+project name, its published ports, and the UID the containers run as so files
+they create belong to you. Run it once per clone or worktree — see
+[docs/local-docker-environment.md](docs/local-docker-environment.md).
 
 Create an administrator for the first login:
 
@@ -65,6 +71,17 @@ docker compose exec php php bin/console app:create-admin-user admin@example.com 
 ```
 
 The email and password are required positional arguments. Command-created users are marked as email-verified.
+
+To add a populated multi-user demo to the local database, load the development
+fixtures. Existing users, comics, and other application data are preserved, and
+running the command again is safe:
+
+```bash
+docker compose exec -T php php bin/console app:load-demo-fixtures
+```
+
+The fixture accounts, shared password, generated comic files, and included app
+states are listed in [the local demo fixture guide](docs/demo-fixtures.md).
 
 Development services:
 
@@ -94,11 +111,17 @@ Use `backend/.env.local` for machine-specific values and secrets:
 ```dotenv
 APP_SECRET=replace-with-a-random-value
 APP_DATA_KEY=replace-with-a-persistent-random-value
-DATABASE_URL="mysql://cbz_user:cbz_password@database:3306/cbz_reader?serverVersion=8.0&charset=utf8mb4"
 MAILER_DSN=smtp://mailpit:1025
 ```
 
-Only when running Symfony directly outside Docker, override `APP_URL` in `backend/.env.local`; Docker development reads it from the root `.env`.
+Docker database credentials belong in the root `.env`; Compose passes the same
+raw `MYSQL_*` values to MySQL and Symfony. When running Symfony directly in the
+development environment, set `DATABASE_HOST`, `DATABASE_PORT`,
+`MYSQL_DATABASE`, `MYSQL_USER`, `MYSQL_PASSWORD`, and
+`DATABASE_SERVER_VERSION` in `backend/.env.local`. Production uses
+`DATABASE_URL`; percent-encode URI-reserved characters in its credential and
+database-name components. Only when running Symfony directly outside Docker,
+override `APP_URL` there too; Docker development reads it from the root `.env`.
 
 Generate suitable local secrets with `openssl rand -hex 32` for `APP_SECRET` and `openssl rand -base64 32` for `APP_DATA_KEY`.
 
@@ -132,10 +155,14 @@ Important configuration variables:
   nonce-based Content-Security-Policy. Account configuration and verification
   are documented in [`docs/advertising.md`](docs/advertising.md).
 - `GOOGLE_ANALYTICS_ENABLED`, `GOOGLE_ANALYTICS_MEASUREMENT_ID` — optional
-  GA4 audience measurement, off by default. Analytics also requires a valid
-  `ADSENSE_CLIENT` for Google's certified Privacy & Messaging CMP, but
-  `ADSENSE_ENABLED` may stay false. No Analytics tag or measurement request is
-  made until analytics consent is granted; see [`docs/analytics.md`](docs/analytics.md).
+  GA4 audience measurement, off by default and independent of AdSense: it needs
+  only its own switch and a valid `G-` measurement id, never an
+  `ADSENSE_CLIENT`. Who asks for consent follows from what is enabled — Google's
+  certified Privacy & Messaging CMP where advertising is on, this application's
+  own Analytics preferences where it is not — and no Analytics tag or
+  measurement request is made until that consent is granted. `/privacy`,
+  `/cookies` and `/terms` load no Google script in any configuration. See
+  [`docs/analytics.md`](docs/analytics.md).
 - `METRON_SHARED_ENABLED` — whether this server may spend its own Metron account
   on behalf of every user. Off unless set; a user's personal Metron token is
   unaffected by it.
@@ -221,7 +248,7 @@ docker compose exec php php bin/console app:cleanup-expired-shares
 docker compose exec php php bin/console cache:clear
 ```
 
-`app:cleanup-comics` moves orphaned files to recoverable quarantine storage. Run its dry-run mode first.
+`app:cleanup-comics` moves orphaned files to quarantine, where they can be restored by hand for 7 days before `app:cleanup-personal-data` deletes them. Run its dry-run mode first.
 
 ### Scheduled maintenance
 
@@ -244,18 +271,23 @@ in [SSH-deploy.md §7](SSH-deploy.md#7-background-jobs-cron--systemd-timers).
 
 ### Frontend
 
-Run inside the existing Node 22 development container:
+Run the complete frontend checks from the repository root with Node.js 22.12 or
+newer. The host is required because committed-artifact checks read files outside
+`frontend/` that are deliberately not mounted into the development container.
 
 ```bash
-docker compose exec frontend_dev npm test
-docker compose exec frontend_dev npm run lint
-docker compose exec frontend_dev npm run build
-docker compose exec frontend_dev npm run audit:production
-docker compose exec frontend_dev npm run check:routes
-docker compose exec frontend_dev npm run check:seo
+npm run audit:production --prefix frontend
+npm run lint --prefix frontend
+npm test --prefix frontend
+npm run test:coverage --prefix frontend
+npm run check:dead-code --prefix frontend
+npm run check:duplication --prefix frontend
+npm run check:routes --prefix frontend
+npm run check:csp --prefix frontend
+npm run check:tools --prefix frontend
+APP_URL=https://comics.starbugstone.com npm run build --prefix frontend
+APP_URL=https://comics.starbugstone.com npm run check:seo --prefix frontend
 ```
-
-Alternatively, run `npm ci` and the same scripts from `frontend/` with a local Node.js 22 installation.
 
 `lint` runs with `--max-warnings=0`, so a warning fails it. The `check:` scripts
 guard artefacts that are committed rather than rebuilt on the way to production
@@ -263,14 +295,6 @@ guard artefacts that are committed rather than rebuilt on the way to production
 the generated sitemap, robots and canonical metadata, and the crawlable
 landing copy inside the built `index.html`. `check:seo` reads
 `APP_URL`, so run it after a build made with the same value CI uses.
-
-**`check:tools` and `check:csp` must be run from the host, not from
-`frontend_dev`:**
-
-```bash
-npm run check:tools --prefix frontend
-npm run check:csp --prefix frontend
-```
 
 The container mounts only `scripts/generate-nginx-routes.mjs`, never the whole
 `scripts/` directory, because that directory can hold `scripts/.env.deploy` with
@@ -311,26 +335,28 @@ policy.
 
 ### Continuous integration
 
-`.github/workflows/build-frontend.yml` ("Validate Application") runs everything
-above on pull requests into `main`, `develop`, `feature/**`, `docs/**`, `fix/**`
-and `ci/**`, and on pushes to `main` and `develop`. A weekly
-`security-audit.yml` re-runs the frontend and backend dependency audits on their
-own schedule.
-
-Pull requests validate without deploying. After the documented O2Switch setup,
-successful pushes to `develop` and `main` deploy the same validated frontend
-artifact and backend commit through the backup-gated transaction described
-under [Production deployment](#production-deployment).
+**Validate Application** runs the checks above on pull requests into `main`,
+`develop`, `feature/**`, `docs/**`, `fix/**` and `ci/**`. **Deploy O2Switch** runs
+the same checks on pushes to `main` and `develop` before deploying the frontend
+and backend together. **Scheduled Dependency Audit** runs separately each week.
+[O2Switch deployment setup and rollout](docs/continuous-deployment.md)
 
 ## Dropbox integration
 
 Dropbox support is optional and operates as a one-way import from Dropbox into the user's server-side library.
 
 1. Create a scoped Dropbox app, preferably with **App folder** access.
-2. Enable `files.content.read`, `files.content.write`, and `account_info.read`.
+2. Enable `files.content.read` and `files.metadata.read`.
 3. Add the exact callback URL used by the application, for example `http://localhost:8080/api/dropbox/callback`.
 4. Configure the `DROPBOX_*` variables in `backend/.env.local`.
 5. Connect the account from the Dropbox page in the application.
+
+Leaving either Dropbox credential empty keeps the integration disabled. The
+Dropbox page remains available as an explanation, but does not offer a connect
+button that cannot work. Withdrawing the credentials from a server whose users
+have already connected disables the integration the same way: every Dropbox
+endpoint answers `503` with the reason, rather than failing on the first call
+Dropbox would have received.
 
 Users can import individual files from the interface. Folder names become tags, and previously imported files are detected to avoid duplicates.
 
@@ -366,11 +392,8 @@ Before every production upgrade:
 
 ## Production deployment
 
-Production releases are backup-gated. Validated pushes to `develop` and `main`
-can deploy staging and production automatically after the one-time O2Switch
-setup:
+Production releases are backup-gated and intentionally separate from CI:
 
-- [O2Switch continuous deployment](docs/continuous-deployment.md) — automatic staging/production, isolation and rollback checklist
 - [SSH deployment guide](SSH-deploy.md) — recommended for a server with SSH and Git access
 - [FTP/FTPS deployment guide](deploy.md) — packaged releases for shared hosting
 
@@ -386,8 +409,11 @@ set the feature values in the host's
 [`docs/analytics.md`](docs/analytics.md).
 
 Google social sign-in also requires account-side setup. Configure each
-installation's exact callback URI and keep its client secret in the host's
-ignored `backend/.env.local`; see [`docs/social-sign-in.md`](docs/social-sign-in.md).
+installation's exact callback URI. The default server-local mode keeps its
+client credentials in the host's ignored `backend/.env.local`; compiled releases
+take the `PROD_OAUTH_GOOGLE_CLIENT_ID` and `PROD_OAUTH_GOOGLE_CLIENT_SECRET`
+pair from `scripts/.env.deploy`. See
+[`docs/social-sign-in.md`](docs/social-sign-in.md).
 
 ## Project layout
 

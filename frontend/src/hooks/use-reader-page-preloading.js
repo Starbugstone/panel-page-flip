@@ -35,23 +35,25 @@ export function useReaderPagePreloading({
   }, [basePageVariant, currentPageRef, currentUnit, effectiveMode, pageCount, preloadWindow, queuePages, readingUnits]);
 
   useEffect(() => {
-    if (effectiveMode === "continuous" || pageCount <= 0) return undefined;
+    if (effectiveMode === "continuous" || pageCount <= 0 || !basePageVariant) return undefined;
     cancelLoadsExcept(currentUnit);
 
     let cancelled = false;
     Promise.all(currentUnit.map((pageIndex) => loadPage(pageIndex, variantFor(pageIndex))))
       .then(() => { if (!cancelled) queueBackgroundPages(); });
 
+    // The window is measured from one page of the spread, and the other side of
+    // it is still on screen however narrow the window is.
     const cleanupTimer = setTimeout(() => evictOutside(
-      Math.max(0, currentPageRef.current - preloadWindow.backward),
-      Math.min(pageCount - 1, currentPageRef.current + preloadWindow.forward)
+      Math.min(Math.max(0, currentPageRef.current - preloadWindow.backward), ...currentUnit),
+      Math.max(Math.min(pageCount - 1, currentPageRef.current + preloadWindow.forward), ...currentUnit)
     ), 1500);
 
     return () => {
       cancelled = true;
       clearTimeout(cleanupTimer);
     };
-  }, [cancelLoadsExcept, currentPageRef, currentUnit, effectiveMode, evictOutside, loadPage, pageCount, preloadWindow, queueBackgroundPages, variantFor]);
+  }, [basePageVariant, cancelLoadsExcept, currentPageRef, currentUnit, effectiveMode, evictOutside, loadPage, pageCount, preloadWindow, queueBackgroundPages, variantFor]);
 
   // Continuous mode renders its own <img> per page, so nothing this cache holds
   // is on screen and holding it would be a second copy of the whole comic.

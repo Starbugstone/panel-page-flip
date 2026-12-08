@@ -1,10 +1,42 @@
-import { loadConsentPlatform } from "@/lib/adsense-loader";
+import { acquireConsentPlatform } from "@/lib/adsense-loader";
 import { logger } from "@/lib/logger";
 import { PRIVACY_CHOICES_OPENING_EVENT } from "@/lib/google-consent";
 
-function showRevocationMessage(win) {
-  win.dispatchEvent?.(new Event(PRIVACY_CHOICES_OPENING_EVENT));
-  win.googlefc.showRevocationMessage();
+/**
+ * Reopen the consent message through Google's certified CMP.
+ *
+ * Funding Choices drains `googlefc.callbackQueue` once during script
+ * initialisation and removes the property afterwards — a click on a private
+ * browsing tab leaves `googlefc.callbackQueue === null`. Pushing onto a fresh
+ * array we create here, or onto a queue the library has already drained,
+ * defers the call forever, which is exactly what was happening before this
+ * change: the click ran, the queue grew by one arrow function, and the
+ * consent panel never opened. Invoke the method directly when it exists; the
+ * dot-call keeps `this` bound to `googlefc`, which is what the library
+ * expects.
+ *
+ * The queue mechanism is still needed when the script is mid-init and
+ * `showRevocationMessage` is not yet defined — the `CONSENT_API_READY`
+ * fallback below covers that race. If the library has already drained by the
+ * time we land here, the fallback is a no-op and the panel will not open
+ * until the user reloads; that matches Funding Choices' own behaviour for
+ * late callers.
+ */
+function reopenConsentMessage(googlefc) {
+  if (typeof googlefc.showRevocationMessage === "function") {
+    googlefc.showRevocationMessage();
+
+    return;
+  }
+
+  // Library has not exposed `showRevocationMessage` yet. The callbackQueue
+  // may already be gone — recreate it before pushing so the CONSENT_API_READY
+  // handler has somewhere to live in case Funding Choices drains after this
+  // point.
+  googlefc.callbackQueue = googlefc.callbackQueue || [];
+  googlefc.callbackQueue.push({
+    CONSENT_API_READY: () => reopenConsentMessage(googlefc),
+  });
 }
 
 /**
@@ -22,10 +54,6 @@ function showRevocationMessage(win) {
  * here. Funding Choices on its own is the consent half without the advertising
  * half, which is what makes it safe on a page rendering a comic.
  *
- * `googlefc.callbackQueue` is Google's own way of queueing a call made before
- * the API is ready, so pushing onto it works whether the script has finished
- * initialising or merely finished downloading.
- *
  * @returns {Promise<boolean>} whether the request reached the CMP at all
  */
 export async function reopenPrivacyChoices({
@@ -34,10 +62,9 @@ export async function reopenPrivacyChoices({
   doc = typeof document === "undefined" ? null : document,
 } = {}) {
   if (!win) return false;
+  win.dispatchEvent?.(new Event(PRIVACY_CHOICES_OPENING_EVENT));
 
-  if (!win.googlefc) {
-    await loadConsentPlatform(client, { doc });
-  }
+  await acquireConsentPlatform(client, { win, doc });
 
   const googlefc = win.googlefc;
   if (!googlefc) {
@@ -49,16 +76,7 @@ export async function reopenPrivacyChoices({
   }
 
   try {
-    if (typeof googlefc.showRevocationMessage === "function") {
-      showRevocationMessage(win);
-
-      return true;
-    }
-
-    googlefc.callbackQueue = googlefc.callbackQueue || [];
-    googlefc.callbackQueue.push({
-      CONSENT_API_READY: () => showRevocationMessage(win),
-    });
+    reopenConsentMessage(googlefc);
 
     return true;
   } catch (error) {

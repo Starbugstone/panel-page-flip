@@ -11,13 +11,8 @@ use App\Message\ShareInvitationNotification;
 use App\Repository\ShareInvitationTokenRepository;
 use Doctrine\ORM\EntityManagerInterface;
 use Psr\Log\LoggerInterface;
-use Symfony\Component\DependencyInjection\Attribute\Autowire;
-use Symfony\Component\Mailer\MailerInterface;
-use Symfony\Component\Mime\Address;
-use Symfony\Component\Mime\Email;
 use Symfony\Component\Messenger\MessageBusInterface;
 use Symfony\Component\RateLimiter\RateLimiterFactory;
-use Twig\Environment;
 
 /**
  * Everything that changes a sharing relationship.
@@ -57,26 +52,22 @@ class ComicShareService
      * every share that was possible before folder sharing existed still gets
      * exactly the email it always got.
      */
-    public const MAX_LISTED_INVITATIONS = 20;
+    public const MAX_LISTED_INVITATIONS = ComicShareInvitationMailer::MAX_LISTED_INVITATIONS;
 
-    /** How many titles a summarised notice names before it stops counting. */
-    private const SUMMARY_SAMPLE_SIZE = 10;
+    /** A repeat redemption of a comic the account no longer has. */
+    public const NO_LONGER_HELD = 'no_longer_held';
+
+    private const ALREADY_YOURS = ['status' => 'already_yours', 'message' => 'You already have this comic.'];
 
     public function __construct(
         private readonly EntityManagerInterface $entityManager,
         private readonly ComicShareRepository $shareRepository,
         private readonly ShareInvitationTokenRepository $tokenRepository,
-        private readonly MailerInterface $mailer,
-        private readonly Environment $twig,
+        private readonly ComicShareInvitationMailer $invitationMailer,
         private readonly LoggerInterface $logger,
         private readonly SecurityAuditLogger $auditLogger,
         private readonly RateLimiterFactory $shareInvitationLimiter,
         private readonly MessageBusInterface $messageBus,
-        private readonly PublicUrl $publicUrl,
-        #[Autowire('%mailer_from_address%')]
-        private readonly string $mailerFromAddress,
-        #[Autowire('%mailer_from_name%')]
-        private readonly string $mailerFromName,
     ) {
     }
 
@@ -112,7 +103,7 @@ class ComicShareService
      *
      * @param list<Comic> $comics
      *
-     * @return array<int, array{status: string, message?: string, code?: string, shareId?: int|null}>
+     * @return array<int, array{status: string, message?: string, code?: string, shareId?: int|null, notificationState?: string}>
      *                                                                                                 keyed by comic id
      *
      * @throws ShareException when the whole batch is refused — a bad recipient,
@@ -130,6 +121,7 @@ class ComicShareService
         $this->assertSenderResponsibility($senderResponsibilityAccepted);
         $email = $this->assertInvitableRecipient($owner, $recipientEmail);
 
+        /** @var array<int, array{status: string, message?: string, code?: string, shareId?: int|null, notificationState?: string}> $outcomes */
         $outcomes = [];
         $invitable = [];
         $existing = $this->shareRepository->findForComicsAndRecipient($comics, $email);
@@ -247,6 +239,7 @@ class ComicShareService
             ]);
         }
 
+        /** @var array<int, array{status: string, message?: string, code?: string, shareId?: int|null, notificationState?: string}> $outcomes */
         return $outcomes;
     }
 
@@ -290,12 +283,12 @@ class ComicShareService
     ): array {
         $this->assertSharingAvailable($comic, $owner);
         $email = ComicShare::normaliseEmail((string) $recipient->getEmail());
-        $share = $this->shareRepository->findForComicAndRecipient($comic, $email);
+        $share = $this->findRecipientShare($comic, $recipient);
 
         // Already theirs, or already offered and still open. Redeeming does not
         // restart either.
-        if ($share !== null && ($share->getStatus() === ComicShare::STATUS_ACCEPTED || $share->isPending())) {
-            return ['status' => 'already_yours', 'message' => 'You already have this comic.'];
+        if ($this->isHeld($share)) {
+            return self::ALREADY_YOURS;
         }
 
         $share = $this->openOrReuseShare($share, $comic, $owner, $email);
@@ -348,6 +341,52 @@ class ComicShareService
     }
 
     /**
+     * What repeating a redemption reports, without changing anything.
+     *
+     * The use this account spent already bought its one share, so a repeat can
+     * only describe where that share stands now. Reopening one here is how a
+     * spent code would undo an owner's revocation.
+     *
+     * @return array{status: string, message: string}
+     */
+    public function describeHeldClaim(Comic $comic, User $recipient): array
+    {
+        return $this->isHeld($this->findRecipientShare($comic, $recipient))
+            ? self::ALREADY_YOURS
+            : ['status' => self::NO_LONGER_HELD, 'message' => 'You no longer have this comic. Ask the owner to share it again.'];
+    }
+
+    /**
+     * Whether the owner took this comic back from this recipient after the code
+     * was issued.
+     *
+     * A code minted afterwards is a fresh offer and may reopen the row. An older
+     * one is not: the revocation is the owner's later word on this recipient.
+     */
+    public function wasRevokedSince(Comic $comic, User $recipient, \DateTimeImmutable $issuedAt): bool
+    {
+        $share = $this->findRecipientShare($comic, $recipient);
+
+        return $share?->getStatus() === ComicShare::STATUS_REVOKED
+            && $share->getRevokedAt() > $issuedAt;
+    }
+
+    /**
+     * The row between this comic and this account, under the address it was
+     * addressed to or, after an address change, through the linked account.
+     */
+    private function findRecipientShare(Comic $comic, User $recipient): ?ComicShare
+    {
+        return $this->shareRepository->findForComicAndRecipient($comic, (string) $recipient->getEmail())
+            ?? $this->shareRepository->findOneBy(['comic' => $comic, 'recipientUser' => $recipient]);
+    }
+
+    private function isHeld(?ComicShare $share): bool
+    {
+        return $share !== null && ($share->getStatus() === ComicShare::STATUS_ACCEPTED || $share->isPending());
+    }
+
+    /**
      * Send a fresh link for an invitation that is already pending, invalidating
      * the previous one.
      *
@@ -390,7 +429,7 @@ class ComicShareService
                     throw new ShareException('This folder invitation is no longer available to resend.', 410);
                 }
                 $this->assertSharingAvailable($memberComic, $memberOwner);
-                $member->markPending($this->invitationExpiry())->refreshSnapshots()->awaitNotification();
+                $member->markPending($this->invitationExpiry())->markShared()->refreshSnapshots()->awaitNotification();
             }
 
             $this->reserveInvitationAllowance($owner);
@@ -425,7 +464,11 @@ class ComicShareService
         // leaves the invitation exactly as it was.
         $this->reserveInvitationAllowance($owner);
 
-        $share->markPending($this->invitationExpiry())->refreshSnapshots();
+        // A resend is a fresh sharing action against this relationship, so it
+        // counts for recipient ordering the same as opening one: somebody the
+        // owner chased last week is a likelier next recipient than somebody
+        // they invited a year ago and never followed up.
+        $share->markPending($this->invitationExpiry())->markShared()->refreshSnapshots();
         $this->revokeOutstandingTokens($share);
 
         [$plaintext, $hash] = ShareInvitationToken::generate();
@@ -434,7 +477,7 @@ class ComicShareService
         $this->entityManager->flush();
 
         try {
-            $this->sendInvitationEmail($share, $comic, $owner, $plaintext);
+            $this->invitationMailer->send($share, $comic, $owner, $plaintext);
         } catch (\Throwable $exception) {
             $share->markNotificationFailed();
             $this->entityManager->flush();
@@ -718,6 +761,7 @@ class ComicShareService
     public function revoke(ComicShare $share): void
     {
         $share->refreshSnapshots()->markRevoked();
+        $this->passInvitationLinkOn($share);
         $this->revokeOutstandingTokens($share);
         $this->entityManager->flush();
 
@@ -741,6 +785,7 @@ class ComicShareService
         $shares = $this->shareRepository->findLiveSharesForComic($comic);
         foreach ($shares as $share) {
             $share->refreshSnapshots()->markRevoked();
+            $this->passInvitationLinkOn($share);
             $this->revokeOutstandingTokens($share);
         }
         $this->entityManager->flush();
@@ -850,6 +895,7 @@ class ComicShareService
             if ($share->getStatus() === ComicShare::STATUS_ACCEPTED) {
                 ++$accepted;
             }
+            $this->passInvitationLinkOn($share);
             $this->revokeOutstandingTokens($share);
             $share->markUnavailable($reason);
         }
@@ -1005,7 +1051,11 @@ class ComicShareService
             return $share;
         }
 
-        return $share->setOwner($owner)->refreshSnapshots()->resetAdultConfirmation();
+        return $share
+            ->setOwner($owner)
+            ->markShared()
+            ->refreshSnapshots()
+            ->resetAdultConfirmation();
     }
 
     /**
@@ -1133,7 +1183,7 @@ class ComicShareService
         // against are committed by the time anybody can click one.
         $this->entityManager->flush();
 
-        $this->sendGroupedInvitationEmail($prepared, $owner, $folderName);
+        $this->invitationMailer->sendGrouped($prepared, $owner, $folderName);
 
         foreach ($prepared as $invitation) {
             $invitation->share->markNotified();
@@ -1147,7 +1197,7 @@ class ComicShareService
     /** The two records every new sharing relationship leaves behind. */
     private function auditInvitation(ComicShare $share, User $owner): void
     {
-        $comic = $share->getComic();
+        $comic = $share->getComic() ?? throw new \LogicException('A new share must reference a comic.');
 
         $this->auditLogger->audit(SecurityAuditLogger::SHARE_CREATED, [
             'actor_user_id' => $owner->getId(),
@@ -1196,160 +1246,6 @@ class ComicShareService
         return $outcome;
     }
 
-    private function sendInvitationEmail(ComicShare $share, Comic $comic, User $owner, string $plaintextToken): void
-    {
-        $ownerName = $owner->getName() ?: '@'.$owner->getUsername();
-
-        // An email is the least controlled surface there is: it sits in an inbox,
-        // gets previewed on a lock screen and is scanned on the way. For an
-        // explicit comic the template is given no title and no cover to show, so
-        // the identifying details stay behind the age gate rather than being
-        // announced by the notification of it.
-        $body = $this->twig->render('emails/share_comic.html.twig', [
-            'comic' => $comic,
-            'explicitContent' => $comic->isExplicitContent(),
-            'userName' => $ownerName,
-            'siteName' => $this->mailerFromName,
-            'shareLink' => $this->invitationUrl($plaintextToken),
-            'privacyUrl' => $this->publicUrl->to('/privacy'),
-            'expiresAt' => $share->getExpiresAt(),
-        ]);
-
-        $email = (new Email())
-            ->from(new Address($this->mailerFromAddress, $this->mailerFromName))
-            ->replyTo((string) $owner->getEmail())
-            ->to($share->getRecipientEmailNormalized())
-            ->subject($ownerName . ' shared a comic with you!')
-            ->html($body);
-
-        $this->mailer->send($email);
-    }
-
-    /**
-     * One message for a whole bulk share.
-     *
-     * A hand-picked bulk share keeps one link per comic. A folder share carries
-     * one link for the whole snapshot, because it is accepted or declined as
-     * one invitation even though its resulting grants remain per comic.
-     *
-     * For a hand-picked bulk share past {@see MAX_LISTED_INVITATIONS}, the links
-     * come out and a summary goes in; those independent invitations wait on the
-     * Sharing page. A folder batch is different: its summary keeps the single
-     * batch link, regardless of how many comics the folder contains.
-     *
-     * @param list<PreparedInvitation> $prepared
-     */
-    private function sendGroupedInvitationEmail(array $prepared, User $owner, ?string $folderName = null): void
-    {
-        $isFolderBatch = $prepared[0]->share->getInvitationBatchId() !== null;
-        if ($isFolderBatch && $folderName === null) {
-            $folderName = $prepared[0]->share->getInvitationBatchName();
-        }
-
-        // One comic is not a group. Falling back keeps the ordinary case on the
-        // template that has always described it.
-        if (count($prepared) === 1 && !$isFolderBatch) {
-            $only = $prepared[0];
-            $this->sendInvitationEmail($only->share, $only->comic, $owner, $only->plaintextToken);
-
-            return;
-        }
-
-        $ownerName = $owner->getName() ?: '@'.$owner->getUsername();
-        $recipient = $prepared[0]->share->getRecipientEmailNormalized();
-        $expiresAt = $prepared[0]->share->getExpiresAt();
-        $listLinks = !$isFolderBatch && count($prepared) <= self::MAX_LISTED_INVITATIONS;
-
-        $invitations = array_map(
-            function (PreparedInvitation $invitation) use ($listLinks): array {
-                $explicit = $invitation->comic->isExplicitContent();
-
-                return [
-                    // Withheld rather than rendered and hidden: an email is
-                    // previewed on lock screens and read by scanners, so an
-                    // explicit comic must not be named in one at all.
-                    'title' => $explicit ? null : $invitation->comic->getTitle(),
-                    'author' => $explicit ? null : $invitation->comic->getAuthor(),
-                    'explicitContent' => $explicit,
-                    // Not minted into the summary at all. A link that is not
-                    // rendered is a capability that never entered the message,
-                    // which is the same reason the queue carries ids only.
-                    'shareLink' => $listLinks ? $this->invitationUrl($invitation->plaintextToken) : null,
-                ];
-            },
-            $prepared
-        );
-
-        $body = $this->twig->render('emails/share_comics.html.twig', [
-            'invitations' => $invitations,
-            'listLinks' => $listLinks,
-            'isFolderBatch' => $isFolderBatch,
-            'batchLink' => $isFolderBatch
-                ? $this->invitationUrl($prepared[0]->plaintextToken)
-                : null,
-            // The same age gate the per-comic blocks apply, so a summary cannot
-            // become the one place an explicit comic gets named.
-            'sampleTitles' => $listLinks ? [] : $this->summaryTitles($invitations),
-            'sharingUrl' => $this->publicUrl->to('/sharing'),
-            'folderName' => $folderName,
-            'comicCount' => count($invitations),
-            'explicitCount' => count(array_filter($invitations, static fn (array $i): bool => $i['explicitContent'])),
-            'userName' => $ownerName,
-            'siteName' => $this->mailerFromName,
-            'privacyUrl' => $this->publicUrl->to('/privacy'),
-            'expiresAt' => $expiresAt,
-        ]);
-
-        $email = (new Email())
-            ->from(new Address($this->mailerFromAddress, $this->mailerFromName))
-            ->replyTo((string) $owner->getEmail())
-            ->to($recipient)
-            ->subject($folderName === null
-                ? sprintf(
-                    '%s shared %d %s with you!',
-                    $ownerName,
-                    count($invitations),
-                    count($invitations) === 1 ? 'comic' : 'comics'
-                )
-                : sprintf(
-                    '%s shared %d %s from "%s" with you!',
-                    $ownerName,
-                    count($invitations),
-                    count($invitations) === 1 ? 'comic' : 'comics',
-                    $folderName
-                ))
-            ->html($body);
-
-        $this->mailer->send($email);
-    }
-
-    /**
-     * A few titles, so a summary says what it is about rather than only how
-     * many. Explicit comics are skipped rather than truncated into: they are
-     * counted separately in the same email and naming one here would undo the
-     * gate every other part of this file keeps shut.
-     *
-     * @param list<array{title: string|null, explicitContent: bool}> $invitations
-     *
-     * @return list<string>
-     */
-    private function summaryTitles(array $invitations): array
-    {
-        $titles = [];
-        foreach ($invitations as $invitation) {
-            if ($invitation['explicitContent'] || $invitation['title'] === null) {
-                continue;
-            }
-
-            $titles[] = $invitation['title'];
-            if (count($titles) === self::SUMMARY_SAMPLE_SIZE) {
-                break;
-            }
-        }
-
-        return $titles;
-    }
-
     /**
      * All durable grants represented by the invitation that contains this row.
      * Public so response presenters can describe the one decision accurately.
@@ -1370,25 +1266,64 @@ class ComicShareService
      *
      * @return list<ComicShare>
      */
-    private function invitationDecisionShares(ComicShare $share): array
+    public function invitationDecisionShares(ComicShare $share): array
     {
         if ($share->getInvitationBatchId() === null || $share->getStatus() !== ComicShare::STATUS_PENDING) {
             return [$share];
         }
 
-        $pending = array_values(array_filter(
+        $pending = $this->openInvitationMembers($share);
+
+        return $pending === [] ? [$share] : $pending;
+    }
+
+    /** @return list<ComicShare> */
+    private function openInvitationMembers(ComicShare $share): array
+    {
+        return array_values(array_filter(
             $this->invitationMembers($share),
             static fn (ComicShare $member): bool => $member->getStatus() === ComicShare::STATUS_PENDING
                 && !$member->isTombstoned()
                 && $member->getComic() !== null
         ));
+    }
 
-        return $pending === [] ? [$share] : $pending;
+    /**
+     * Keep a folder invitation's link alive when the grant it hangs from goes.
+     *
+     * A folder invitation has one token anchored to one of its grants, while the
+     * decision it carries covers them all. Withdrawing the anchor must not take
+     * the emailed link away from the comics still being offered, so the link
+     * moves to one of those. Call before retiring this share's own tokens.
+     */
+    public function passInvitationLinkOn(ComicShare $share): void
+    {
+        if ($share->getInvitationBatchId() === null) {
+            return;
+        }
+
+        $live = array_filter(
+            $share->getInvitationTokens()->toArray(),
+            static fn (ShareInvitationToken $token): bool => $token->getComicShare() === $share && $token->isUsable()
+        );
+        if ($live === []) {
+            return;
+        }
+
+        foreach ($this->openInvitationMembers($share) as $member) {
+            if ($member !== $share) {
+                foreach ($live as $token) {
+                    $token->moveTo($member);
+                }
+
+                return;
+            }
+        }
     }
 
     public function invitationUrl(string $plaintextToken): string
     {
-        return $this->publicUrl->to('/share/invitation/'.$plaintextToken);
+        return $this->invitationMailer->invitationUrl($plaintextToken);
     }
 
     /**
@@ -1398,7 +1333,8 @@ class ComicShareService
     private function revokeOutstandingTokens(ComicShare $share): void
     {
         foreach ($share->getInvitationTokens() as $token) {
-            if ($token->getUsedAt() === null) {
+            // A link already passed on to another grant is no longer this one's.
+            if ($token->getUsedAt() === null && $token->getComicShare() === $share) {
                 $token->revoke();
             }
         }

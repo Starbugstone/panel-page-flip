@@ -4,7 +4,10 @@ declare(strict_types=1);
 
 namespace App\Controller;
 
+use App\Entity\User;
 use App\Service\DropboxClientFactory;
+use App\Service\DropboxConfiguration;
+use App\Service\DropboxFileTooLargeException;
 use App\Service\DropboxImportService;
 use App\Service\PublicUrl;
 use App\Service\SecurityAuditLogger;
@@ -28,8 +31,7 @@ class DropboxController extends AbstractController
     private SessionInterface $session;
 
     public function __construct(
-        private readonly string $dropboxAppKey,
-        private readonly string $dropboxAppSecret,
+        private readonly DropboxConfiguration $configuration,
         private readonly string $dropboxRedirectUri,
         RequestStack $requestStack,
         private readonly HttpClientInterface $httpClient,
@@ -46,6 +48,10 @@ class DropboxController extends AbstractController
     public function connect(): Response
     {
         $this->requireUser();
+        $refusal = $this->refuseUnlessConfigured();
+        if ($refusal !== null) {
+            return $refusal;
+        }
 
         // Random state, echoed back by Dropbox, to protect the callback from CSRF.
         $state = bin2hex(random_bytes(16));
@@ -53,12 +59,12 @@ class DropboxController extends AbstractController
         $this->logger->debug('Dropbox OAuth state created.', ['session_id' => hash('sha256', $this->session->getId())]);
 
         $authUrlParams = http_build_query([
-            'client_id' => $this->dropboxAppKey,
+            'client_id' => $this->configuration->appKey(),
             'redirect_uri' => $this->dropboxRedirectUri,
             'response_type' => 'code',
             'token_access_type' => 'offline', // To get a refresh token
             'state' => $state,
-            'scope' => 'files.content.read files.content.write account_info.read',
+            'scope' => 'files.content.read files.metadata.read',
         ]);
 
         return new RedirectResponse('https://www.dropbox.com/oauth2/authorize?' . $authUrlParams);
@@ -68,6 +74,10 @@ class DropboxController extends AbstractController
     public function callback(Request $request, EntityManagerInterface $entityManager): Response
     {
         $user = $this->requireUser();
+        $refusal = $this->refuseUnlessConfigured();
+        if ($refusal !== null) {
+            return $refusal;
+        }
 
         $code = $request->query->get('code');
         $returnedState = $request->query->get('state');
@@ -92,8 +102,8 @@ class DropboxController extends AbstractController
                     'grant_type' => 'authorization_code',
                     'code' => $code,
                     'redirect_uri' => $this->dropboxRedirectUri,
-                    'client_id' => $this->dropboxAppKey,
-                    'client_secret' => $this->dropboxAppSecret,
+                    'client_id' => $this->configuration->appKey(),
+                    'client_secret' => $this->configuration->appSecret(),
                 ],
             ]);
 
@@ -127,34 +137,13 @@ class DropboxController extends AbstractController
     public function status(): Response
     {
         $user = $this->requireUser();
-
-        $connected = $user->hasDropboxConnection();
-        $dropboxUser = null;
-        $lastSync = null;
-
-        if ($connected) {
-            try {
-                $account = $this->dropboxClientFactory->createForUser($user)->getAccountInfo();
-                $dropboxUser = $account['name']['display_name'] ?? $account['email'] ?? 'Unknown';
-                $lastSync = $user->getDropboxLastSyncedAt()?->format('c');
-            } catch (\Throwable $e) {
-                // Reported as disconnected so the UI offers to reconnect. A
-                // token Dropbox merely retired has already been refreshed and
-                // retried by the client before reaching here, so what is left
-                // is a revoked grant or Dropbox being unreachable — and neither
-                // leaves anything for this endpoint to repair.
-                $this->logger->info('Dropbox status check failed, treating account as disconnected.', [
-                    'user_id' => $user->getId(),
-                    'exception' => $e,
-                ]);
-                $connected = false;
-            }
-        }
+        $configured = $this->configuration->isConfigured();
+        $connected = $configured && $user->hasDropboxConnection();
 
         return $this->json([
+            'configured' => $configured,
             'connected' => $connected,
-            'user' => $dropboxUser,
-            'lastSync' => $lastSync,
+            'lastSync' => $connected ? $user->getDropboxLastSyncedAt()?->format('c') : null,
         ]);
     }
 
@@ -185,8 +174,9 @@ class DropboxController extends AbstractController
     {
         $user = $this->requireUser();
 
-        if (!$user->hasDropboxConnection()) {
-            return $this->json(['error' => 'Dropbox not connected'], Response::HTTP_BAD_REQUEST);
+        $refusal = $this->refuseUnlessConnected($user);
+        if ($refusal !== null) {
+            return $refusal;
         }
 
         try {
@@ -217,13 +207,14 @@ class DropboxController extends AbstractController
     {
         $user = $this->requireUser();
 
-        if (!$user->hasDropboxConnection()) {
-            return $this->json(['error' => 'Dropbox not connected'], Response::HTTP_BAD_REQUEST);
+        $refusal = $this->refuseUnlessConnected($user);
+        if ($refusal !== null) {
+            return $refusal;
         }
 
         $data = \App\Http\JsonRequestDecoder::decode($request);
-        $filePath = is_array($data) ? ($data['path'] ?? null) : null;
-        $fileName = is_array($data) ? ($data['fileName'] ?? null) : null;
+        $filePath = $data['path'] ?? null;
+        $fileName = $data['fileName'] ?? null;
         $filePath = is_string($filePath) && $filePath !== '' ? $filePath : null;
         $fileName = is_string($fileName) && $fileName !== '' ? $fileName : null;
 
@@ -266,6 +257,8 @@ class DropboxController extends AbstractController
                     'tags' => array_merge([DropboxImportService::IMPORT_TAG], $targetFile['tags']),
                 ],
             ]);
+        } catch (DropboxFileTooLargeException $e) {
+            return $this->json(['error' => $e->getMessage()], Response::HTTP_REQUEST_ENTITY_TOO_LARGE);
         } catch (\Throwable $e) {
             $this->logger->error('Dropbox import failed.', ['user_id' => $user->getId(), 'exception' => $e]);
             return $this->json(['error' => 'Import failed.'], Response::HTTP_INTERNAL_SERVER_ERROR);
@@ -277,8 +270,9 @@ class DropboxController extends AbstractController
     {
         $user = $this->requireUser();
 
-        if (!$user->hasDropboxConnection()) {
-            return $this->json(['error' => 'Dropbox not connected'], Response::HTTP_BAD_REQUEST);
+        $refusal = $this->refuseUnlessConnected($user);
+        if ($refusal !== null) {
+            return $refusal;
         }
 
         try {
@@ -288,8 +282,10 @@ class DropboxController extends AbstractController
             // runs the same loop with its own limit.
             $result = $this->dropboxImport->syncUser($client, $user, $this->dropboxSyncLimit);
 
-            $user->setDropboxLastSyncedAt(new \DateTimeImmutable());
-            $entityManager->flush();
+            if ($result['failed'] === 0) {
+                $user->setDropboxLastSyncedAt(new \DateTimeImmutable());
+                $entityManager->flush();
+            }
 
             $message = $result['failed'] > 0
                 ? sprintf(
@@ -308,5 +304,39 @@ class DropboxController extends AbstractController
             $this->logger->error('Dropbox import failed.', ['user_id' => $user->getId(), 'exception' => $e]);
             return $this->json(['error' => 'Dropbox import failed.'], Response::HTTP_INTERNAL_SERVER_ERROR);
         }
+    }
+
+    /** The refusal a caller gets when this server has no Dropbox application, or null. */
+    private function refuseUnlessConfigured(): ?Response
+    {
+        if ($this->configuration->isConfigured()) {
+            return null;
+        }
+
+        return $this->json(
+            ['error' => DropboxConfiguration::UNAVAILABLE_MESSAGE],
+            Response::HTTP_SERVICE_UNAVAILABLE
+        );
+    }
+
+    /**
+     * The refusal a caller gets when nothing can be read from Dropbox for this
+     * user, or null. Credentials withdrawn after an account connected leave a
+     * stored token that no longer opens anything, so the server's own state is
+     * answered first and the client is told to stop asking rather than being
+     * handed the 500 the client factory would raise.
+     */
+    private function refuseUnlessConnected(User $user): ?Response
+    {
+        $refusal = $this->refuseUnlessConfigured();
+        if ($refusal !== null) {
+            return $refusal;
+        }
+
+        if (!$user->hasDropboxConnection()) {
+            return $this->json(['error' => 'Dropbox not connected'], Response::HTTP_BAD_REQUEST);
+        }
+
+        return null;
     }
 }

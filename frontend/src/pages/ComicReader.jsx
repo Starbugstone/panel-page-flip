@@ -1,5 +1,5 @@
 import { useCallback, useMemo, useRef, useState } from "react";
-import { useNavigate, useParams } from "react-router-dom";
+import { useLocation, useNavigate, useParams } from "react-router-dom";
 
 import { ReaderShell } from "@/components/reader/ReaderShell";
 import { ReaderView } from "@/components/reader/ReaderView";
@@ -29,10 +29,13 @@ import { useReaderWakeLock } from "@/hooks/use-reader-wake-lock";
 import { useReaderZoomedWheel } from "@/hooks/use-reader-zoomed-wheel";
 import { useToast } from "@/hooks/use-toast.js";
 import { useViewportProfile } from "@/hooks/use-viewport-profile";
+import { libraryPathToComic } from "@/lib/library-view";
+import { isUsableImage } from "@/lib/reader-pages";
 import { effectiveReaderSettings, hasReaderOverride } from "@/lib/reader-preferences";
 
 export default function ComicReader() {
   const { comicId } = useParams();
+  const location = useLocation();
   const navigate = useNavigate();
   const { toast } = useToast();
   const { updateComicProgress } = useComicLibrary();
@@ -49,7 +52,7 @@ export default function ComicReader() {
 
   // Destructured rather than kept as an object: the hook returns a fresh one
   // every render, and an effect that depends on it re-runs forever.
-  const { imageCache, imageCacheRef, loadedVariants, loadPage, cancelLoadsExcept,
+  const { imageCache, loadedVariants, loadPage, cancelLoadsExcept,
     queuePages, evictOutside, retryPage: retryCachedPage, reset: resetPageCache } = usePageImageCache({ comicId, pageCount });
 
   const profile = useViewportProfile();
@@ -78,12 +81,19 @@ export default function ComicReader() {
     resetPage(loaded?.readingProgress?.currentPage ? loaded.readingProgress.currentPage - 1 : 0, count);
   }, [resetPage]);
   const { comic, loadError, isFetching } = useComicReaderData({ comicId, navigate, toast, onStart, onLoaded });
-  useReaderProgress({ comic, comicId, pageCount, currentPage, toast, onSaved: updateComicProgress });
-  const nextComic = useReaderNextComic(comic);
+  // Recommendations are only displayed at the end. Loading the full catalog
+  // at entry competes with the first image in a large library.
+  const nextComic = useReaderNextComic(comic, pageCount > 0 && currentPage >= pageCount - 3);
 
-  const { geometry: pageGeometry } = usePageGeometry(comicId, pageCount, currentPage);
+  const { geometry: pageGeometry } = usePageGeometry(comicId, pageCount, currentPage, {
+    // Single-page layout learns its shape from the displayed image. A spread
+    // may inspect neighbouring pages after the visible page has arrived.
+    enabled: isLoaded && (settings.mode === "continuous"
+      || (settings.mode === "double" && isUsableImage(imageCache[currentPage]))),
+  });
   const layout = useReaderLayout({ settings, profile, pageCount, pageGeometry, currentPage });
   const { effectiveMode, readingUnits, currentUnit } = layout;
+  useReaderProgress({ comic, comicId, pageCount, currentPage, currentUnit, toast, onSaved: updateComicProgress });
 
   // Continuous mode scrolls natively and only borrows the zoom number to widen
   // its pages, so the transform is switched off there rather than handed a
@@ -98,8 +108,8 @@ export default function ComicReader() {
   });
 
   const turns = useReaderPageTurns({
-    currentPage, pageCount, currentUnit, readingUnits, effectiveMode,
-    imageCacheRef, goToLogicalPage, resetPosition,
+    currentPage, pageCount, readingUnits, effectiveMode,
+    goToLogicalPage, resetPosition,
   });
   const { retryPage, forceReload } = useReaderPageReload({
     currentPage, currentPageRef, pageCount, retryCachedPage, variantFor, toast,
@@ -135,8 +145,8 @@ export default function ComicReader() {
 
   const { book, view, actions } = useReaderViewModel({
     comic, comicId, pageCount, currentPage, currentPageRef, layout, pageGeometry,
-    imageCache, loadedVariants, variantFor, retryPage, fallbackImages: turns.fallbackImages,
-    settings, profile, transform, isZoomed, isFullscreen, isChromeHidden, showThumbnails,
+    imageCache, loadedVariants, variantFor, retryPage,
+    settings, profile, transform, isZoomed, isFullscreen, isChromeHidden, isSettingsOpen, showThumbnails,
     swipeOffset, isSwiping, preferredZoomLevel, hasContextOverride,
     preferencesState: { isLoaded, isSaving, hasSyncError },
     pointer, settingsActions, turns, goToLogicalPage, toggleChrome, forceReload,
@@ -148,7 +158,10 @@ export default function ComicReader() {
   if (Boolean(comicId) && isFetching) {
     return <div className="flex min-h-[60vh] items-center justify-center bg-background"><Skeleton className="h-[60vh] w-full max-w-md" /></div>;
   }
-  if (!comic) return <ComicReaderLoadFailure loadError={loadError} onLeave={() => navigate("/dashboard")} />;
+  if (!comic) {
+    const returnTo = libraryPathToComic(undefined, location.state?.libraryReturnTo);
+    return <ComicReaderLoadFailure loadError={loadError} onLeave={() => navigate(returnTo)} />;
+  }
 
   return (
     <ReaderShell
@@ -167,7 +180,7 @@ export default function ComicReader() {
         actions={actions}
         suggestions={suggestions}
         nextComic={nextComic}
-        onNextComic={() => navigate(`/read/${nextComic.id}`)}
+        onNextComic={() => navigate(`/read/${nextComic.id}`, { state: location.state })}
       />
     </ReaderShell>
   );

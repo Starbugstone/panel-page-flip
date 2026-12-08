@@ -25,6 +25,7 @@ final class ComicInfoParser
     private const MAX_SUMMARY_LENGTH = 20_000;
     private const MAX_PAGES = 20_000;
     private const MAX_CREATORS_PER_ROLE = 50;
+    private const MAX_INTEGER = 2_147_483_647;
 
     private const CREATOR_ROLES = [
         'Writer' => 'writer',
@@ -53,15 +54,15 @@ final class ComicInfoParser
 
         $info = new ComicInfo(
             title: $this->text($root, 'Title'),
-            series: $this->text($root, 'Series'),
-            issueNumber: $this->text($root, 'Number'),
+            series: $this->text($root, 'Series', ComicInfo::MAX_SERIES_LENGTH),
+            issueNumber: $this->text($root, 'Number', ComicInfo::MAX_ISSUE_NUMBER_LENGTH),
             issueCount: $this->positiveInt($root, 'Count'),
             volume: $this->positiveInt($root, 'Volume'),
-            publisher: $this->text($root, 'Publisher'),
-            summary: $this->text($root, 'Summary', self::MAX_SUMMARY_LENGTH),
+            publisher: $this->text($root, 'Publisher', ComicInfo::MAX_PUBLISHER_LENGTH),
+            summary: $this->summary($root),
             publishedAt: $this->publishedAt($root),
             languageCode: $this->languageCode($root),
-            ageRating: $this->text($root, 'AgeRating'),
+            ageRating: $this->text($root, 'AgeRating', ComicInfo::MAX_AGE_RATING_LENGTH),
             readingDirection: ReadingDirection::fromManga($this->text($root, 'Manga')),
             creators: $this->creators($root),
             classification: $this->classification($root),
@@ -105,11 +106,19 @@ final class ComicInfoParser
         return $value === '' ? null : mb_substr($value, 0, $limit);
     }
 
+    /** Cut on a character boundary: 20,000 emoji are within the length and well past the column. */
+    private function summary(\SimpleXMLElement $root): ?string
+    {
+        $summary = $this->text($root, 'Summary', self::MAX_SUMMARY_LENGTH);
+
+        return $summary === null ? null : mb_strcut($summary, 0, ComicInfo::MAX_SUMMARY_BYTES);
+    }
+
     private function positiveInt(\SimpleXMLElement $root, string $field): ?int
     {
-        $value = $this->text($root, $field);
+        $value = $this->boundedInt($this->text($root, $field));
 
-        return $value !== null && ctype_digit($value) && (int) $value > 0 ? (int) $value : null;
+        return $value !== null && $value > 0 ? $value : null;
     }
 
     /** ISO 639 codes only, so a free-text language never reaches the column. */
@@ -220,7 +229,7 @@ final class ComicInfoParser
                 break;
             }
 
-            $image = $this->attributeInt($element, 'Image');
+            $image = $this->boundedInt($this->attribute($element, 'Image'), self::MAX_PAGES - 1);
             if ($image === null || $image < 0 || isset($pages[$image + 1])) {
                 continue;
             }
@@ -248,9 +257,23 @@ final class ComicInfoParser
 
     private function attributeInt(\SimpleXMLElement $element, string $name): ?int
     {
-        $value = $this->attribute($element, $name);
+        return $this->boundedInt($this->attribute($element, $name));
+    }
 
-        return $value !== null && preg_match('/^\d+$/', $value) === 1 ? (int) $value : null;
+    private function boundedInt(?string $value, int $maximum = self::MAX_INTEGER): ?int
+    {
+        if ($value === null || !ctype_digit($value)) {
+            return null;
+        }
+
+        $decimal = ltrim($value, '0');
+        $ceiling = (string) $maximum;
+        if (strlen($decimal) > strlen($ceiling)
+            || (strlen($decimal) === strlen($ceiling) && strcmp($decimal, $ceiling) > 0)) {
+            return null;
+        }
+
+        return (int) $decimal;
     }
 
     private function positiveAttribute(\SimpleXMLElement $element, string $name): ?int

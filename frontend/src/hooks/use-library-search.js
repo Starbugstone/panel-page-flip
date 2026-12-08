@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useToast } from "@/hooks/use-toast.js";
+import { libraryRequestKey } from "@/lib/comic-library";
 import { buildLibraryUrl } from "@/lib/library-view";
 
 const MAX_QUERY_LENGTH = 100;
@@ -19,6 +20,9 @@ export function useLibrarySearch({ loadLibrary, ownership, isFolderView, activeF
   const { toast } = useToast();
   const [isSearching, setIsSearching] = useState(false);
   const [isSearchActive, setIsSearchActive] = useState(false);
+  // The request whose answer the library now holds. It changes only when a load
+  // finishes, because the previous list stays on screen until then.
+  const [settledRequestKey, setSettledRequestKey] = useState(null);
   const lastComicsUrl = useRef("/api/comics");
   const lastSearchQuery = useRef("");
   const searchRequestId = useRef(0);
@@ -32,11 +36,15 @@ export function useLibrarySearch({ loadLibrary, ownership, isFolderView, activeF
     try {
       await loadLibrary({ url, fuzzyQuery });
     } finally {
-      if (searchRequestId.current === requestId) setIsSearching(false);
+      if (searchRequestId.current === requestId) {
+        setIsSearching(false);
+        setSettledRequestKey(libraryRequestKey(url, fuzzyQuery));
+      }
     }
   }, [loadLibrary]);
 
   const locationUrl = buildLibraryUrl({ ownership, isFolderView, activeFolderId });
+  const folderLocationPending = isFolderView && (foldersLoading || invalidFolder);
 
   const loadComics = useCallback(async () => {
     setIsSearchActive(false);
@@ -47,18 +55,25 @@ export function useLibrarySearch({ loadLibrary, ownership, isFolderView, activeF
     // Resolve the viewer's private folder tree first. This avoids a guaranteed
     // 400/404 request for malformed or stale bookmarked folder ids before the
     // URL fallback can replace them with the root location.
-    if (isFolderView && (foldersLoading || invalidFolder)) return undefined;
+    //
+    // The request bookkeeping is repeated here rather than delegated to
+    // fetchComics: that function can set state synchronously, which an effect
+    // body may not do without provoking the cascading renders the lint rule
+    // guards against.
+    if (folderLocationPending) return undefined;
     lastComicsUrl.current = locationUrl;
     lastSearchQuery.current = "";
     const requestId = searchRequestId.current + 1;
     searchRequestId.current = requestId;
     let ignore = false;
     loadLibrary({ url: locationUrl, fuzzyQuery: "" }).finally(() => {
-      if (!ignore && searchRequestId.current === requestId) setIsSearching(false);
-      if (!ignore) setIsSearchActive(false);
+      if (ignore || searchRequestId.current !== requestId) return;
+      setIsSearching(false);
+      setIsSearchActive(false);
+      setSettledRequestKey(libraryRequestKey(locationUrl, ""));
     });
     return () => { ignore = true; };
-  }, [foldersLoading, invalidFolder, isFolderView, loadLibrary, locationUrl]);
+  }, [folderLocationPending, loadLibrary, locationUrl]);
 
   const search = async ({ query = "", tags = [] }) => {
     const safeQuery = query.slice(0, MAX_QUERY_LENGTH);
@@ -90,6 +105,8 @@ export function useLibrarySearch({ loadLibrary, ownership, isFolderView, activeF
   return {
     isSearching,
     isSearchActive,
+    /** Whether the comics held right now are the ones this location asked for. */
+    isLocationListLoaded: !isSearchActive && settledRequestKey === libraryRequestKey(locationUrl, ""),
     search,
     loadComics,
     /** Reload whatever is on screen, search terms and all, after a change to it. */

@@ -11,6 +11,7 @@ use App\Service\Pagination\PaginatedResult;
 use App\Service\Pagination\PaginationRequest;
 use Doctrine\Bundle\DoctrineBundle\Repository\ServiceEntityRepository;
 use Doctrine\DBAL\LockMode;
+use Doctrine\ORM\Query;
 use Doctrine\Persistence\ManagerRegistry;
 use Symfony\Component\Security\Core\Exception\UnsupportedUserException;
 use Symfony\Component\Security\Core\User\PasswordAuthenticatedUserInterface;
@@ -18,11 +19,6 @@ use Symfony\Component\Security\Core\User\PasswordUpgraderInterface;
 
 /**
  * @extends ServiceEntityRepository<User>
- *
- * @method User|null find($id, $lockMode = null, $lockVersion = null)
- * @method User|null findOneBy(array $criteria, array $orderBy = null)
- * @method User[]    findAll()
- * @method User[]    findBy(array $criteria, array $orderBy = null, $limit = null, $offset = null)
  */
 class UserRepository extends ServiceEntityRepository implements PasswordUpgraderInterface
 {
@@ -275,7 +271,12 @@ class UserRepository extends ServiceEntityRepository implements PasswordUpgrader
             return [];
         }
 
-        $stats = [];
+        $stats = array_fill_keys($userIds, [
+            'comicCount' => 0,
+            'storageUsedBytes' => 0,
+            'unmeasuredComicCount' => 0,
+            'tagCount' => 0,
+        ]);
         foreach ($this->comics->getStorageStatsByOwner($userIds) as $userId => $comicStats) {
             $stats[$userId] = $comicStats + ['tagCount' => 0];
         }
@@ -289,7 +290,10 @@ class UserRepository extends ServiceEntityRepository implements PasswordUpgrader
             ->getQuery()
             ->getScalarResult();
         foreach ($tagRows as $row) {
-            $stats[(int) $row['creatorId']]['tagCount'] = (int) $row['total'];
+            $creatorId = (int) $row['creatorId'];
+            if (isset($stats[$creatorId])) {
+                $stats[$creatorId]['tagCount'] = (int) $row['total'];
+            }
         }
 
         return $stats;
@@ -347,5 +351,21 @@ class UserRepository extends ServiceEntityRepository implements PasswordUpgrader
             ->getQuery()
             ->setLockMode(LockMode::PESSIMISTIC_WRITE)
             ->getResult();
+    }
+
+    /**
+     * Lock one account's row and bring the entity up to date with it.
+     *
+     * @return User|null null when the account no longer exists
+     */
+    public function lockAndRefresh(User $user): ?User
+    {
+        return $this->createQueryBuilder('u')
+            ->where('u.id = :id')
+            ->setParameter('id', $user->getId())
+            ->getQuery()
+            ->setHint(Query::HINT_REFRESH, true)
+            ->setLockMode(LockMode::PESSIMISTIC_WRITE)
+            ->getOneOrNullResult();
     }
 }

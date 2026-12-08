@@ -26,6 +26,16 @@ final class ComicUploadCompleteTest extends AbstractApiTestCase
         self::assertSame('Missing fileId parameter', $payload['message']);
     }
 
+    public function testCompleteRejectsAContainerFileId(): void
+    {
+        $this->createAndLoginUser();
+
+        $payload = $this->postJson('/api/comics/upload/complete', ['fileId' => ['not-a-scalar']]);
+
+        self::assertResponseStatusCodeSame(400);
+        self::assertSame('Invalid fileId.', $payload['message']);
+    }
+
     public function testCompleteForAnUnknownUploadIsRejected(): void
     {
         $this->createAndLoginUser();
@@ -40,8 +50,8 @@ final class ComicUploadCompleteTest extends AbstractApiTestCase
     {
         $user = $this->createAndLoginUser();
         $fileId = 'upload-incomplete';
-        $this->temporaryUploadDirectories[] = sys_get_temp_dir()
-            . '/comic_uploads/' . $user->getId() . '/' . $fileId;
+        $this->temporaryUploadDirectories[] = self::getContainer()->getParameter('upload_staging_directory')
+            . '/' . $user->getId() . '/' . $fileId;
 
         $this->postJson('/api/comics/upload/init', [
             'fileId' => $fileId,
@@ -57,6 +67,74 @@ final class ComicUploadCompleteTest extends AbstractApiTestCase
         self::assertSame('Not all chunks received', $payload['message']);
         self::assertSame(0, $payload['chunksReceived']);
         self::assertSame(2, $payload['chunksExpected']);
+    }
+
+    /** @dataProvider chunkedCompletionFailureProvider */
+    public function testCompleteReportsTheSpecificSafeUploadFailure(
+        \RuntimeException $failure,
+        int $expectedStatus,
+        string $expectedMessage
+    ): void {
+        $user = $this->createAndLoginUser();
+        $fileId = 'upload-completion-failure';
+        $directory = self::getContainer()->getParameter('upload_staging_directory') . '/' . $user->getId() . '/' . $fileId;
+        $this->temporaryUploadDirectories[] = $directory;
+
+        $this->postJson('/api/comics/upload/init', [
+            'fileId' => $fileId,
+            'filename' => 'failure.cbz',
+            'totalChunks' => 1,
+            'metadata' => ['title' => 'Failure details'],
+        ]);
+        self::assertResponseIsSuccessful();
+
+        $chunkPath = tempnam(sys_get_temp_dir(), 'comic-chunk-');
+        self::assertIsString($chunkPath);
+        file_put_contents($chunkPath, 'chunk contents');
+        $this->browser()->request(
+            'POST',
+            '/api/comics/upload/chunk',
+            ['fileId' => $fileId, 'chunkIndex' => '0'],
+            ['chunk' => new UploadedFile($chunkPath, 'chunk', 'application/octet-stream', null, true)],
+            array_merge(['HTTP_ACCEPT' => 'application/json'], $this->csrfHeader())
+        );
+        if (is_file($chunkPath)) unlink($chunkPath);
+        self::assertResponseIsSuccessful();
+
+        $comicService = $this->createMock(ComicService::class);
+        $comicService->method('wouldExceedQuota')->willReturn(false);
+        $comicService->method('uploadComic')->willThrowException($failure);
+        static::getContainer()->set(ComicService::class, $comicService);
+
+        $payload = $this->postJson('/api/comics/upload/complete', ['fileId' => $fileId]);
+
+        self::assertResponseStatusCodeSame($expectedStatus);
+        self::assertSame($expectedMessage, $payload['message']);
+        self::assertStringNotContainsString('/srv/private', $payload['message']);
+    }
+
+    public function chunkedCompletionFailureProvider(): iterable
+    {
+        yield 'source rejected' => [
+            new ComicUploadRejectedException('Uploaded file is not a valid or supported comic source.'),
+            400,
+            'Uploaded file is not a valid or supported comic source.',
+        ];
+        yield 'quota exceeded' => [
+            new StorageQuotaExceededException('internal quota wording'),
+            413,
+            'User storage quota exceeded.',
+        ];
+        yield 'quota lock busy' => [
+            new StorageQuotaBusyException('internal lock wording'),
+            409,
+            'Another storage operation is already in progress. Please try again.',
+        ];
+        yield 'unexpected server error' => [
+            new \RuntimeException('Database failed at /srv/private/comics.'),
+            500,
+            'Upload failed because of a server error. Please try again later.',
+        ];
     }
 
     public function testCreateWithoutAFileIsRejected(): void
@@ -93,6 +171,33 @@ final class ComicUploadCompleteTest extends AbstractApiTestCase
         self::assertResponseStatusCodeSame(400);
         $payload = json_decode((string) $this->browser()->getResponse()->getContent(), true);
         self::assertSame('Title is required', $payload['message']);
+
+        if (is_file($path)) {
+            unlink($path);
+        }
+    }
+
+    public function testCreateRejectsMalformedTagJsonBeforeCallingTheUploadService(): void
+    {
+        $this->createAndLoginUser();
+        $comicService = $this->createMock(ComicService::class);
+        $comicService->expects(self::never())->method('uploadComic');
+        static::getContainer()->set(ComicService::class, $comicService);
+        $path = tempnam(sys_get_temp_dir(), 'comic-');
+        self::assertIsString($path);
+        file_put_contents($path, 'cbz');
+
+        $this->browser()->request(
+            'POST',
+            '/api/comics',
+            ['title' => 'Malformed tags', 'tags' => '{not-json'],
+            ['file' => new UploadedFile($path, 'issue.cbz', 'application/zip', null, true)],
+            array_merge(['HTTP_ACCEPT' => 'application/json'], $this->csrfHeader())
+        );
+
+        self::assertResponseStatusCodeSame(400);
+        $payload = json_decode((string) $this->browser()->getResponse()->getContent(), true, flags: JSON_THROW_ON_ERROR);
+        self::assertSame('Tags must be a JSON array of strings.', $payload['message']);
 
         if (is_file($path)) {
             unlink($path);

@@ -6,7 +6,8 @@ cannot be loaded, the reader stays usable with safe defaults.
 
 Open **Reader settings** from the sliders button at the top-right of a page.
 Changes apply immediately and save in the background. **Reset defaults** returns
-every reader option to its default value.
+every reader option to its default value. The panel has its own labelled close
+button as well as the standard `Escape` and outside-click dismissal.
 
 ## Page sizing
 
@@ -14,7 +15,7 @@ every reader option to its default value.
 | --- | --- |
 | Best fit | Shows the complete page inside the available reader area without changing its aspect ratio. This is the default. |
 | Fit width | Uses the available width. Tall pages scroll vertically. |
-| Fit height | Uses the available height without changing the page aspect ratio. |
+| Fit height | Uses the available height without changing the page aspect ratio, giving a two-page spread the full reader width when it needs it. |
 | Original size | Uses the image's native dimensions. Oversized pages scroll horizontally or vertically. |
 
 Changing page size does not reload the comic or reset reading progress. Changing
@@ -133,7 +134,8 @@ contexts, as are portrait and landscape on the same device.
 The reader will suggest a fit that suits the screen — fit width on a phone in
 portrait, best fit on a tablet — as a small prompt above the controls. It is a
 suggestion: accepting it records a page size for that context, and dismissing it
-means nothing changes. Rotating a device never rewrites a choice on its own.
+means nothing changes. The prompt gets out of the way while reader settings are
+open. Rotating a device never rewrites a choice on its own.
 
 Contexts are recognised from what the browser reports about the viewport and the
 pointer, never from the user-agent string, so a narrow desktop window gets a
@@ -164,10 +166,16 @@ that space back to the page.
 The grid button at the top-right opens a strip of page thumbnails along the
 bottom of the reader. Selecting one turns to that page; the current page is
 marked, and the strip scrolls to keep it in view as you read. Thumbnails are
-tab-reachable and activate with Enter or Space.
+tab-reachable and activate with Enter or Space. The strip reserves the measured
+height of the fixed page controls below its buttons, including on narrow
+screens, so visible thumbnails cannot sit behind the bar or lose pointer input
+to it.
 
 Thumbnails load around wherever you are rather than all at once, so opening the
-navigator on a long book does not fetch hundreds of images.
+navigator on a long book does not fetch hundreds of images. They share the
+four-request cover budget, request low browser priority, and unmount outside
+the scroll margin and the three-page window around the reading position.
+Revisiting a thumbnail uses its stable browser-cache URL.
 
 ## How far ahead it reads
 
@@ -178,9 +186,30 @@ and cut to the next page alone when the connection is slow or the user has asked
 to save data. There is no setting; the same window decides both what is fetched
 early and what is released.
 
+The visible page requests high browser priority; sequential preloads request
+low priority. A page turn clears the old queue before cancelling its current
+request, preventing cancellation from starting obsolete work. Replacement
+queues retain their own requested image variant and comic loader.
+
+The reader waits for its first container measurement before assigning image
+URLs. In particular, revealing a continuous page must not start downloading a
+default desktop rendition and then replace it with the measured mobile size.
+
+Single-page reading does not request a geometry manifest. Spread reading
+waits for the visible image before inspecting neighbouring pages, while
+continuous reading retains its geometry-assisted scroll layout. Abandoned
+geometry requests are aborted. The full catalog used for next-comic ranking
+is fetched only within three pages of the end, keeping it off the initial
+loading path for long comics.
+
 Continuous mode instead follows the scroll viewport: visible and nearby pages
 hold images, while pages outside the proximity margin return to stable
 placeholders.
+
+In every reading mode, a requested page is replaced by the same animated
+comic-panel placeholder used by covers in **My Comics** until its image has
+decoded. Fast turns and jumps therefore show that the destination is loading
+instead of leaving the previous page on screen.
 
 ## Page quality
 
@@ -204,16 +233,25 @@ behind them.
 
 ## Leaving the reader
 
-**Back to Library** returns to the comic, not to the top of the library: the
-folder holding it opens, and its card is scrolled into view and briefly
-highlighted — the same landing the folder bar's **Last read** button gives. A
-comic filed nowhere returns to the whole library, where its card is found the
-same way.
+**Back to Library** returns to the comic, not to the top of the library. When
+the reader was opened from a folder, that folder opens and its card is scrolled
+into view and briefly highlighted — the same landing the folder bar's **Last
+read** button gives. A comic filed nowhere returns to the whole library, where
+its card is found the same way.
 
-The folder comes from the library list the header already holds, so a reader
-opened without one behind it — a bookmark, a fresh tab, a shared link — returns
-to the plain library instead. The URL carries the request as `?jump=<comic id>`
-alongside the folder, and any navigation within the library drops it.
+Opening the reader from a quick view such as **Currently reading**, **Not
+started**, or **Shared with me** remembers that view. **Back to Library**
+restores it and returns to the comic there instead of changing to **All
+comics**. Moving to the next comic inside the reader keeps the same return
+location. If the comic cannot be loaded, the error page's **Return to Library**
+action uses that remembered location too.
+
+The quick view or folder is remembered in browser navigation state. If a reader
+is opened without that state — a bookmark, a fresh tab, a shared link — the
+folder comes from the library list the header already holds, or the reader
+returns to the plain library when the comic was never listed. The dashboard URL
+carries the request as `?jump=<comic id>` alongside the view or folder, and any
+navigation within the library drops it.
 
 ## Keyboard controls
 
@@ -235,6 +273,16 @@ another editable control.
 Navigation and progress always use the source comic's one-based logical page
 numbers. Spread and continuous renderers present those pages differently, but
 never persist a synthetic spread, viewport number or scroll percentage.
+
+A comic is completed once the final page is on screen. A closing two-page spread
+saves its first page with an explicit completion flag, because its saved page
+number never reaches the last page. The first page never sets that flag, so a
+comic short enough to fit one opening spread is not finished by opening it. A
+two-page comic read that way stays in progress unless the reader jumps to page 2.
+
+A save the server overrules, because another tab or device holds an equal or
+newer revision with a different position, is sent once more above that revision.
+There is no second retry, so two savers cannot keep overruling each other.
 
 Page URLs are created in one source-neutral helper and retain the protected
 `/api/comics/{id}/pages/{page}` endpoint, with the requested size as a query

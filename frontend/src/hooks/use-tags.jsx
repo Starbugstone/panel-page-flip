@@ -10,31 +10,46 @@ const TagContext = createContext(undefined);
 
 // Stable identity so a signed-out render does not produce a new context value.
 const EMPTY_TAGS = [];
+const TAG_CACHE_TIME = 5 * 60 * 1000;
+
+function tagCacheOwner(user) {
+  if (!user) return null;
+  if (user.id != null) return `id:${user.id}`;
+  return user.email ? `email:${user.email}` : null;
+}
+
+const emptyCache = () => ({ owner: null, tags: EMPTY_TAGS, fetchedAt: null, adminContext: null });
+
+/**
+ * Whether the cache can answer for this account and section without asking the
+ * server again. The admin context is part of the test: admin search sees every
+ * account's tags, so a cache filled outside it would silently under-report.
+ */
+function isCacheFresh(cache, owner, isAdminContext) {
+  return owner !== null
+    && cache.owner === owner
+    && cache.fetchedAt !== null
+    && cache.adminContext === isAdminContext
+    && (Date.now() - cache.fetchedAt) < TAG_CACHE_TIME;
+}
 
 /**
  * Tag search, answered from the cache when it can be.
  *
  * The local pass runs first so typing feels immediate, and a cache filled
- * recently in the same context is treated as the answer. The admin context is
- * part of that test: admin search sees every account's tags, so a cache filled
- * outside it would silently under-report.
+ * recently in the same context is treated as the answer.
  */
-function useTagSearch({ tagsRef, lastFetchedRef, lastFetchedAdminContextRef }) {
+function useTagSearch({ cacheRef, owner, ownerRef }) {
   return useCallback(async (query, isAdminContext = false) => {
     if (!query || query.trim().length < 2) {
       return [];
     }
 
-    // Try to search locally first for immediate feedback
-    const localResults = fuzzyFilter(tagsRef.current, query, ['name']);
+    const cache = cacheRef.current;
+    const ownedTags = owner !== null && cache.owner === owner ? cache.tags : EMPTY_TAGS;
+    const localResults = fuzzyFilter(ownedTags, query, ['name']);
 
-    // If we have local results and they were fetched recently, use them
-    const CACHE_TIME = 5 * 60 * 1000; // 5 minutes
-    if (
-      lastFetchedRef.current
-      && lastFetchedAdminContextRef.current === isAdminContext
-      && (Date.now() - lastFetchedRef.current) < CACHE_TIME
-    ) {
+    if (isCacheFresh(cache, owner, isAdminContext)) {
       return localResults;
     }
 
@@ -46,73 +61,81 @@ function useTagSearch({ tagsRef, lastFetchedRef, lastFetchedAdminContextRef }) {
         : `/api/tags/search?q=${encodeURIComponent(query.trim())}`;
 
       const data = await api.get(url);
+      if (owner !== ownerRef.current) return [];
       return data.tags || [];
     } catch (error) {
       logger.error('Error searching tags:', error);
+      if (owner !== ownerRef.current) return [];
       // Fall back to local results if API fails
       return localResults;
     }
-  }, [lastFetchedAdminContextRef, lastFetchedRef, tagsRef]);
+  }, [cacheRef, owner, ownerRef]);
 }
 
 export function TagProvider({ children }) {
-  const [tags, setTags] = useState([]);
+  // Rendered copy of the cache below, so a signed-out or newly signed-in render
+  // never shows the last account's tags.
+  const [visible, setVisible] = useState(emptyCache);
   const [isLoading, setIsLoading] = useState(false);
-  const [lastFetched, setLastFetched] = useState(null);
-  const tagsRef = useRef([]);
-  const lastFetchedRef = useRef(null);
-  const lastFetchedAdminContextRef = useRef(null);
+  const cacheRef = useRef(emptyCache());
+  const inFlightRequestsRef = useRef(new Map());
+  const mountedRef = useRef(true);
   const { user } = useAuth();
   const { toast } = useToast();
-  // Who is signed in *now*, readable from an async callback that closed over an
-  // earlier value. Written after commit rather than during render, which is
-  // what a ref is allowed to do.
-  const userRef = useRef(user);
-  useEffect(() => { userRef.current = user; }, [user]);
+  const owner = tagCacheOwner(user);
+  const ownerRef = useRef(owner);
+  useEffect(() => { ownerRef.current = owner; }, [owner]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+
+  const publishCache = useCallback((next) => {
+    cacheRef.current = next;
+    setVisible(next);
+  }, []);
+
+  const requestTags = useCallback((force = false, isAdminContext = false) => {
+    if (owner === null) return Promise.resolve(EMPTY_TAGS);
+
+    if (!force && isCacheFresh(cacheRef.current, owner, isAdminContext)) {
+      return Promise.resolve(cacheRef.current.tags);
+    }
+
+    const existingRequest = inFlightRequestsRef.current.get(isAdminContext);
+    if (existingRequest?.requestedFor === owner) return existingRequest.promise;
+
+    const requestedFor = owner;
+    const url = isAdminContext ? '/api/tags?adminContext=true' : '/api/tags';
+    const promise = api.get(url).then((data) => {
+      if (!mountedRef.current || requestedFor !== ownerRef.current) return EMPTY_TAGS;
+
+      const fetchedTags = data.tags || [];
+      publishCache({
+        owner: requestedFor,
+        tags: fetchedTags,
+        fetchedAt: Date.now(),
+        adminContext: isAdminContext,
+      });
+      return fetchedTags;
+    }).finally(() => {
+      if (inFlightRequestsRef.current.get(isAdminContext)?.promise === promise) {
+        inFlightRequestsRef.current.delete(isAdminContext);
+      }
+    });
+
+    inFlightRequestsRef.current.set(isAdminContext, { requestedFor, promise });
+    return promise;
+  }, [owner, publishCache]);
 
   // Function to fetch all tags
   const fetchTags = useCallback(async (force = false, isAdminContext = false) => {
-    // Skip if not logged in
-    if (!user) {
-      return [];
-    }
+    if (owner === null) return EMPTY_TAGS;
 
-    // If we have tags and they were fetched recently (within 5 minutes), use cached version
-    // unless force refresh is requested
-    const CACHE_TIME = 5 * 60 * 1000; // 5 minutes in milliseconds
-    if (
-      !force
-      && tagsRef.current.length > 0
-      && lastFetchedRef.current
-      && lastFetchedAdminContextRef.current === isAdminContext
-      && (Date.now() - lastFetchedRef.current) < CACHE_TIME
-    ) {
-      return tagsRef.current;
-    }
-
-    // Only the session that asked may answer. Without this a slow response for
-    // the previous account lands after another user has signed in and shows
-    // them tags that were never theirs.
-    const requestedFor = user;
     setIsLoading(true);
     try {
-      // Only pass adminContext when we're explicitly in the admin section
-      const url = isAdminContext 
-        ? '/api/tags?adminContext=true' 
-        : '/api/tags';
-      
-      const data = await api.get(url);
-      const fetchedTags = data.tags || [];
-      
-      if (requestedFor !== userRef.current) return [];
-
-      const fetchedAt = Date.now();
-      tagsRef.current = fetchedTags;
-      lastFetchedRef.current = fetchedAt;
-      lastFetchedAdminContextRef.current = isAdminContext;
-      setTags(fetchedTags);
-      setLastFetched(fetchedAt);
-      return fetchedTags;
+      return await requestTags(force, isAdminContext);
     } catch (error) {
       logger.error('Error fetching tags:', error);
       // Only show toast for non-auth errors
@@ -123,88 +146,78 @@ export function TagProvider({ children }) {
           variant: 'destructive',
         });
       }
-      return [];
+      return EMPTY_TAGS;
     } finally {
       setIsLoading(false);
     }
-  }, [toast, user]);
+  }, [owner, requestTags, toast]);
 
-  const searchTags = useTagSearch({ tagsRef, lastFetchedRef, lastFetchedAdminContextRef });
+  const searchTags = useTagSearch({ cacheRef, owner, ownerRef });
 
-  // Function to add a tag to the local cache after creation
+  /**
+   * A tag just created here joins the cache without a round trip. A cache
+   * belonging to nobody — or to the account before this one — is replaced
+   * rather than added to, so the new tag is visible without carrying anything
+   * that was never this account's.
+   */
   const addTagToCache = useCallback((newTag) => {
-    setTags(prevTags => {
-      // Check if tag already exists
-      if (prevTags.some(tag => tag.id === newTag.id)) {
-        return prevTags;
-      }
-      const updatedTags = [...prevTags, newTag];
-      tagsRef.current = updatedTags;
-      return updatedTags;
-    });
-  }, []);
+    if (owner === null) return;
 
-  // Prefetch on mount and when the user changes.
-  //
-  // fetchTags is the right thing for a consumer to call from an event handler,
-  // but not from here: it flips isLoading synchronously, so mounting the
-  // provider rendered twice before a request had even left. This path issues
-  // the request directly and applies the result once it arrives, and ignores a
-  // response that lands after the account changed.
+    const cache = cacheRef.current;
+    const known = cache.owner === owner ? cache.tags : EMPTY_TAGS;
+    if (known.some((tag) => tag.id === newTag.id)) return;
+
+    publishCache({
+      ...cache,
+      owner,
+      tags: [...known, newTag],
+      // Still unfetched for this account: one known tag is not the list.
+      fetchedAt: cache.owner === owner ? cache.fetchedAt : null,
+    });
+  }, [owner, publishCache]);
+
+  // Prefetch on mount and when the user changes without showing an event-level
+  // loading state. Consumers share this request through requestTags.
   useEffect(() => {
-    if (!user) return undefined;
+    if (owner === null) return;
 
     const path = window.location.pathname;
     if (!(path.startsWith('/dashboard') || path.startsWith('/admin') || path.startsWith('/upload'))) {
-      return undefined;
+      return;
     }
 
-    let ignore = false;
-    api.get('/api/tags')
-      .then((data) => {
-        if (ignore) return;
-        const fetchedTags = data.tags || [];
-        const fetchedAt = Date.now();
-        tagsRef.current = fetchedTags;
-        lastFetchedRef.current = fetchedAt;
-        lastFetchedAdminContextRef.current = false;
-        setTags(fetchedTags);
-        setLastFetched(fetchedAt);
-      })
+    void requestTags()
       .catch((error) => {
         logger.error('Error fetching tags:', error);
       });
+  }, [owner, requestTags]);
 
-    return () => { ignore = true; };
-  }, [user]);
-
-  // Logging out empties the cache. The refs are the cache itself, so they are
-  // cleared here; what is handed to consumers is derived below rather than
-  // being a third copy that has to be set back to empty in step.
+  // Logging out invalidates the cache. The rendered copy is left alone because
+  // it is already inert: every read of it is gated on the cache belonging to
+  // the account currently signed in.
   useEffect(() => {
-    if (user) return;
-    tagsRef.current = [];
-    lastFetchedRef.current = null;
-    lastFetchedAdminContextRef.current = null;
-  }, [user]);
+    if (owner === null) cacheRef.current = emptyCache();
+  }, [owner]);
 
   // The context value
   const isAdminContext = useCallback(() => window.location.pathname.startsWith('/admin'), []);
 
   // Signed out means no tags, whatever the last account left behind.
-  const visibleTags = user ? tags : EMPTY_TAGS;
-  const visibleLastFetched = user ? lastFetched : null;
+  const hasCurrentAccountCache = owner !== null && visible.owner === owner;
+  const visibleTags = hasCurrentAccountCache ? visible.tags : EMPTY_TAGS;
+  const visibleLastFetched = hasCurrentAccountCache ? visible.fetchedAt : null;
 
   const value = useMemo(() => ({
     tags: visibleTags,
     isLoading,
     fetchTags,
+    requestTags,
     searchTags,
     addTagToCache,
     lastFetched: visibleLastFetched,
     // Helper function to determine if we're in admin context
     isAdminContext,
-  }), [addTagToCache, fetchTags, isAdminContext, isLoading, visibleLastFetched, searchTags, visibleTags]);
+  }), [addTagToCache, fetchTags, isAdminContext, isLoading, requestTags, visibleLastFetched, searchTags, visibleTags]);
 
   return <TagContext.Provider value={value}>{children}</TagContext.Provider>;
 }

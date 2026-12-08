@@ -14,6 +14,8 @@ use Doctrine\ORM\Mapping as ORM;
 use Symfony\Component\Validator\Constraints as Assert;
 
 #[ORM\Entity(repositoryClass: ComicRepository::class)]
+#[ORM\Index(name: 'IDX_comic_title', columns: ['title'])]
+#[ORM\Index(name: 'IDX_comic_author', columns: ['author'])]
 #[ORM\Index(name: 'IDX_comic_owner_dropbox_path', columns: ['owner_id', 'dropbox_path'])]
 #[ORM\Index(name: 'IDX_comic_owner_series', columns: ['owner_id', 'series'])]
 #[ORM\HasLifecycleCallbacks]
@@ -54,9 +56,11 @@ class Comic
     #[ORM\JoinColumn(nullable: false)]
     private ?User $owner = null;
     
+    /** @var Collection<int, Tag> */
     #[ORM\ManyToMany(targetEntity: Tag::class, inversedBy: 'comics')]
     private Collection $tags;
     
+    /** @var Collection<int, ComicReadingProgress> */
     #[ORM\OneToMany(mappedBy: 'comic', targetEntity: ComicReadingProgress::class, cascade: ['remove'])]
     private Collection $readingProgresses;
     

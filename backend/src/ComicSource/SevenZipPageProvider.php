@@ -3,7 +3,6 @@
 namespace App\ComicSource;
 
 use App\Enum\ComicSourceType;
-use Symfony\Component\Process\Process;
 use Symfony\Contracts\Cache\CacheInterface;
 use Symfony\Contracts\Cache\ItemInterface;
 
@@ -23,10 +22,13 @@ final class SevenZipPageProvider implements ComicPageProviderInterface, ComicInf
     {
         $pages = $this->index($sourcePath, $type);
         if ($page < 1 || !isset($pages[$page - 1])) throw new \OutOfRangeException('Page not found.');
-        $process = new Process(['7z', 'x', '-so', '-spd', '--', $sourcePath, $pages[$page - 1]]);
-        $process->setTimeout(self::TIMEOUT); $process->setInput(null); $process->run();
-        if (!$process->isSuccessful() || $process->getOutput() === '') throw new \RuntimeException('Archive page extraction failed.');
-        return PageResult::fromImageContent($process->getOutput());
+        $content = $this->runWithBoundedOutput(
+            ['7z', 'x', '-so', '-spd', '--', $sourcePath, $pages[$page - 1]],
+            ComicSourceLimits::MAX_PAGE_BYTES,
+            'Archive page exceeds the safety limit.',
+        );
+        if ($content === '') throw new \RuntimeException('Archive page extraction failed.');
+        return PageResult::fromImageContent($content);
     }
     /** @return list<string> */
     private function index(string $path, ComicSourceType $type): array
@@ -46,26 +48,18 @@ final class SevenZipPageProvider implements ComicPageProviderInterface, ComicInf
     {
         try {
             $entry = $this->comicInfoEntry($this->listing($sourcePath, $type));
+            if ($entry === null) return null;
+
+            $xml = $this->runWithBoundedOutput(
+                ['7z', 'x', '-so', '-spd', '--', $sourcePath, $entry],
+                ComicSourceLimits::MAX_METADATA_BYTES,
+                'ComicInfo.xml exceeds the safety limit.',
+            );
         } catch (\RuntimeException) {
             return null;
         }
 
-        if ($entry === null) return null;
-
-        $process = new Process(['7z', 'x', '-so', '-spd', '--', $sourcePath, $entry]);
-        $process->setTimeout(self::TIMEOUT); $process->setInput(null);
-
-        // Read incrementally and stop at the cap. getOutput() would hold the
-        // whole entry first, and how large that is was decided by whoever built
-        // the archive.
-        $xml = ''; $tooLarge = false;
-        $process->run(static function (string $type, string $chunk) use (&$xml, &$tooLarge, $process): void {
-            if ($type !== Process::OUT || $tooLarge) return;
-            $xml .= $chunk;
-            if (strlen($xml) > ComicSourceLimits::MAX_METADATA_BYTES) { $tooLarge = true; $process->stop(0); }
-        });
-
-        if ($tooLarge || !$process->isSuccessful() || $xml === '') return null;
+        if ($xml === '') return null;
 
         return $xml;
     }
@@ -84,22 +78,85 @@ final class SevenZipPageProvider implements ComicPageProviderInterface, ComicInf
     /** Raw `7z l -slt` output, once the archive is confirmed to match its extension. */
     private function listing(string $path, ComicSourceType $type): string
     {
-        $process = new Process(['7z', 'l', '-slt', '--', $path]); $process->setTimeout(self::TIMEOUT); $process->run();
-        if (!$process->isSuccessful()) {
-            // "Is 7z installed?" sends an administrator looking in the wrong
-            // place for CBR, where the usual cause is a 7z built without the
-            // RAR handler rather than a missing binary. Admin → Formats reports
-            // that distinction; this message points there.
-            throw new \RuntimeException($type === ComicSourceType::CBR
-                ? 'Could not read this RAR archive. Check Admin → Formats: CBR needs a 7z built with RAR support.'
-                : sprintf('Could not read this %s archive with 7z.', strtoupper($type->value)));
-        }
-        if (!preg_match('/^Type = (\S+)/mi', $process->getOutput(), $format)) throw new \RuntimeException('Archive format could not be identified.');
+        $failureMessage = $type === ComicSourceType::CBR
+            ? 'Could not read this RAR archive. Check Admin → Formats: CBR needs a 7z built with RAR support.'
+            : sprintf('Could not read this %s archive with 7z.', strtoupper($type->value));
+        $listing = $this->runWithBoundedOutput(
+            ['7z', 'l', '-slt', '--', $path],
+            ComicSourceLimits::MAX_LISTING_BYTES,
+            'Archive listing exceeds the safety limit.',
+            $failureMessage,
+        );
+        if (!preg_match('/^Type = (\S+)/mi', $listing, $format)) throw new \RuntimeException('Archive format could not be identified.');
         $actual = strtolower($format[1]);
         $expected = match ($type) { ComicSourceType::CBR => ['rar', 'rar5'], ComicSourceType::CB7 => ['7z'], ComicSourceType::CBT => ['tar'], default => [] };
         if (!in_array($actual, $expected, true)) throw new \RuntimeException('Archive content does not match its extension.');
 
-        return $process->getOutput();
+        return $listing;
+    }
+
+    /** @param non-empty-list<string> $command */
+    private function runWithBoundedOutput(array $command, int $limitBytes, string $limitMessage, string $failureMessage = 'Archive page extraction failed.'): string
+    {
+        if (!\function_exists('proc_open')) throw new \RuntimeException($failureMessage);
+
+        // Symfony's pipe reader may accumulate a continuously written pipe
+        // before invoking its callback. Read fixed chunks ourselves so the
+        // safety check runs before any unbounded buffer can be allocated.
+        $process = proc_open($command, [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
+        if (!is_resource($process)) throw new \RuntimeException($failureMessage);
+
+        $output = '';
+        $receivedBytes = 0;
+        $deadline = microtime(true) + self::TIMEOUT;
+        fclose($pipes[0]);
+        unset($pipes[0]);
+        foreach ($pipes as $pipe) stream_set_blocking($pipe, false);
+
+        try {
+            while ($pipes !== []) {
+                if (microtime(true) > $deadline) throw new \RuntimeException('Archive command timed out.');
+                $ready = $pipes;
+                $write = $except = [];
+                if (@stream_select($ready, $write, $except, 0, 200_000) === false) throw new \RuntimeException($failureMessage);
+
+                foreach ($ready as $channel => $pipe) {
+                    $chunk = fread($pipe, 8192);
+                    if ($chunk === false) throw new \RuntimeException($failureMessage);
+                    $chunkBytes = strlen($chunk);
+                    if (ComicSourceLimits::wouldExceedByteLimit($receivedBytes, $chunkBytes, $limitBytes)
+                        || !MemoryBudget::fits(2 * ($receivedBytes + $chunkBytes))) {
+                        throw new \RuntimeException($limitMessage);
+                    }
+                    $receivedBytes += $chunkBytes;
+                    if ($channel === 1) $output .= $chunk;
+                    if (feof($pipe)) {
+                        fclose($pipe);
+                        unset($pipes[$channel]);
+                    }
+                }
+            }
+
+            // Closing output is not process exit. Keep the same deadline until
+            // the extractor stops, and retain the status before PHP 8.2 reaps it.
+            do {
+                if (microtime(true) > $deadline) throw new \RuntimeException('Archive command timed out.');
+                $status = proc_get_status($process);
+                if ($status['running']) usleep(10_000);
+            } while ($status['running']);
+            $exitCode = $status['exitcode'];
+            proc_close($process);
+            $process = null;
+            if ($exitCode !== 0) throw new \RuntimeException($failureMessage);
+
+            return $output;
+        } finally {
+            foreach ($pipes as $pipe) fclose($pipe);
+            if (is_resource($process)) {
+                proc_terminate($process, 9);
+                proc_close($process);
+            }
+        }
     }
 
     /** @return list<string> */
@@ -117,6 +174,9 @@ final class SevenZipPageProvider implements ComicPageProviderInterface, ComicInf
                 if ($currentPath !== null && ZipPageProvider::isSafeImage($currentPath) && $entrySize > ComicSourceLimits::MAX_PAGE_BYTES) throw new \RuntimeException('Archive contains an oversized page.');
             }
             if ($entries > ComicSourceLimits::MAX_ENTRIES || $total > ComicSourceLimits::MAX_UNCOMPRESSED_BYTES) throw new \RuntimeException('Archive exceeds safety limits.');
+        }
+        if (ComicSourceLimits::hasUnsafeExpansionRatio($total, (int) @filesize($path))) {
+            throw new \RuntimeException('Archive has an unsafe compression ratio.');
         }
         usort($pages, 'strnatcasecmp'); if ($pages === []) throw new \RuntimeException('Archive contains no supported pages.');
         return $pages;

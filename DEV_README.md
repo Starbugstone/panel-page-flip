@@ -19,6 +19,11 @@ lives in [`docs/`](docs/):
 | [comic-access.md](docs/comic-access.md) | Who may reach a comic, and how the voter decides |
 | [library-covers.md](docs/library-covers.md) | Pacing cover requests, and recovering broken ones |
 | [library-folders.md](docs/library-folders.md) | Private folder tree over the library |
+| [sharing-management.md](docs/sharing-management.md) | Server-paged incoming and outgoing share tables, filters, selection, and bulk actions |
+| [mobile-interface.md](docs/mobile-interface.md) | Responsive layout contract for signed-in user pages |
+| [interface-patterns.md](docs/interface-patterns.md) | Shared visual system, page layouts, keyboard navigation, account recovery, and session ordering |
+| [codebase-review-2026-09.md](docs/codebase-review-2026-09.md) | Main-baseline architecture/security review, refactoring decisions and validation |
+| [performance-review-2026-09.md](docs/performance-review-2026-09.md) | Release comparison, image scheduling, upload improvements and verification |
 | [metadata-enrichment.md](docs/metadata-enrichment.md) | ComicInfo.xml, Metron, Comic Vine |
 | [storage-quota.md](docs/storage-quota.md) | Storage accounting and the per-user quota |
 | [security-logging.md](docs/security-logging.md) | Security/audit channels, retention, alerts |
@@ -27,10 +32,13 @@ lives in [`docs/`](docs/):
 | [admin-bulk-actions.md](docs/admin-bulk-actions.md) | Tick-box selection and bulk actions across the admin tables |
 | [admin-table-controls.md](docs/admin-table-controls.md) | Per-column sorting and filtering across the admin tables |
 | [advertising.md](docs/advertising.md) | Optional AdSense, consent, AdSense Offerwall, strict CSP |
-| [analytics.md](docs/analytics.md) | Optional privacy-first GA4, basic consent mode, route minimisation |
+| [analytics.md](docs/analytics.md) | Optional privacy-first GA4, Consent Mode v2, consent ownership, route minimisation |
 | [social-sign-in.md](docs/social-sign-in.md) | Optional Google OAuth, account linking, passwordless accounts |
 | [application-data-key.md](docs/application-data-key.md) | `APP_DATA_KEY` and credential encryption |
+| [develop-review-2026-09-04.md](docs/develop-review-2026-09-04.md) | Review scope, confirmed regressions, simplifications, and validation evidence |
 | [development-tooling.md](docs/development-tooling.md) | Package manager, quality gates, Content-Security-Policy manifest, crawlable landing copy |
+| [demo-fixtures.md](docs/demo-fixtures.md) | Repeatable local multi-user data, credentials, generated demo comics, loading and reset behavior |
+| [local-docker-environment.md](docs/local-docker-environment.md) | Per-checkout Compose project, ports, container UID, worktree teardown |
 
 ## Current Implementation Status
 
@@ -41,23 +49,24 @@ lives in [`docs/`](docs/):
 - **Registration**: Implemented in `RegistrationController.php`
 - **Password Reset**: Implemented in `ResetPasswordController.php` with email notifications
 - **Password Policy**: Registration, admin API changes and operator console commands all use `PasswordValidator`
+- **User Updates**: `UserUpdateService` validates profile, role, metadata-access, and password changes before touching the managed account, then persists and records admin/security audits in the correct order. `UserController` only authorizes, loads, and presents the result.
 - **Auth Email Branding**: Verification, reset and password-change mail uses the configured `MAILER_FROM_NAME`
 - **User Entity**: Defined in `User.php` with proper properties and relationships
 - **Security**: Access control rules defined to secure API endpoints
 
 #### ✅ Comic Management System
 - **Comic Entity**: Defined in `Comic.php` with properties for title, file path, cover image, etc.
-- **Comic Controller**: Implemented in `ComicController.php` with endpoints for CRUD operations. Includes refined permission checks for operations like comic deletion (owner/admin only).
+- **Comic Controllers**: `ComicController.php` owns listing and single-entry CRUD, `ComicBulkController.php` owns all-or-nothing multi-comic mutations, and `ComicProgressController.php` owns per-reader progress. Upload, metadata, page delivery, and cover routes retain their own focused controllers under the same `/api/comics` prefix.
 - **File Storage**: Comics are stored in user-specific directories at `/uploads/comics/{user_id}/{comic_file.cbz}`
 - **Cover Images**: Stored under `backend/public/uploads/comics/{user_id}/covers/{comic_id}/{cover_image}` and served only through `GET /api/comics/cover/{userId}/{comicId}/{filename}`
-- **Chunked Upload**: Implemented chunked file upload system to handle large comic files (1MB chunks)
+- **Chunked Upload**: Bounded parallel upload requests with server-advertised chunks up to 2 MiB (1 MiB fallback for older servers)
   - Initialization endpoint: `/api/comics/upload/init`
   - Chunk upload endpoint: `/api/comics/upload/chunk`
   - Completion endpoint: `/api/comics/upload/complete`
 
 #### ✅ Reading Progress Tracking
 - **ComicReadingProgress Entity**: Defined in `ComicReadingProgress.php` to track user reading progress
-- **API Endpoints**: Available for saving and retrieving reading progress
+- **API Endpoints**: `ComicProgressController.php` saves and resets per-user reading progress, including revision ordering for concurrent reader saves
 
 #### ✅ Tag System
 - **Tag Entity**: Defined in `Tag.php` for categorizing comics
@@ -68,15 +77,15 @@ lives in [`docs/`](docs/):
 - **ComicShare Entity**: Defined in `ComicShare.php`. A durable, revocable grant of read access to the owner's single copy — sharing never creates a second `Comic` row or a second file
 - **ShareInvitationToken Entity**: Defined in `ShareInvitationToken.php`. Only a SHA-256 hash of each invitation link is stored. One link per invitation, good for a single claim within two months; accepting spends it and revokes every other token for that share, and resending mints a new one and retires the old link
 - **ComicVoter**: `Security/Voter/ComicVoter.php` answers `COMIC_VIEW`, `COMIC_EDIT`, `COMIC_DELETE` and `COMIC_SHARE` for every endpoint that touches a comic
-- **Share Controller**: `ShareController.php` under `/api/shares` — invite, resend, revoke, stop sharing, preview, accept, decline, remove, restore and tombstone cleanup. `GET /shared-by-me` is paged by comic with the same query parameters and `pagination` block as the admin tables, and `DELETE /{id}` lets the owner clear the record of a finished share (revoked, declined or lapsed — a live one is refused with a 409 so deleting can never stand in for revoking)
+- **Share Controller**: `ShareController.php` under `/api/shares` — invite, resend, revoke, stop sharing, preview, accept, decline, remove, restore and tombstone cleanup. `GET /shared-by-me` and `GET /shared-with-me` are server-paged, searchable, sortable and filterable lists of individual comic-recipient grants, and `DELETE /{id}` lets the owner clear the record of a finished share (revoked, declined or lapsed — a live one is refused with a 409 so deleting can never stand in for revoking). See [sharing-management.md](docs/sharing-management.md)
 - **Public Identity**: Every account has a required, case-insensitively unique `username` and a rotatable `U-` user code. `UsernamePolicy.php` is the one definition of what a username may be, `UsernameGenerator.php` invents friendly ones, `UsernameService.php` claims and changes them, and `UserIdentityListener.php` issues both identifiers on `prePersist` so no account can exist without them. See [Public identity: username and `U-` code](#public-identity-username-and-u--code)
 - **Sharing Codes**: `SharingCodeFormat.php` and `ShareCodeType.php` define one wire format in three flavours — `U-` identifies a person, `C-` carries exactly one comic, `G-` carries a package of 2–20. `SharingCodeService.php` issues and resolves user codes; `ShareClaimCodeService.php` mints and redeems content codes. See [Sharing codes](#sharing-codes)
 - **Content Code Lifetime**: `ShareContentCodeLifetime.php` turns `SHARE_CONTENT_CODE_TTL_DAYS` (default 7) into an absolute expiry stamped on each code at minting time, and refuses to construct on a nonsense value so a bad deployment fails on the way up
-- **Sharing Workflow**: `SharingWorkflowController.php` and `SharingWorkflowService.php` add `GET /api/shares/recent-recipients`, `GET /api/shares/folders/{id}/comics` and `POST /api/shares/invitations/bulk` — the one path that opens a direct share. Recipients come only from the caller's own share history and never from a user directory; bulk sharing is a permission gate in front of `ComicShareService::inviteMany()` and creates one ordinary `ComicShare` per comic. See [Privacy: registered users are never discoverable](#privacy-registered-users-are-never-discoverable)
+- **Sharing Workflow**: `SharingWorkflowController.php` and `SharingWorkflowService.php` add `GET /api/shares/recent-recipients`, `GET /api/shares/folders/{id}/comics` and `POST /api/shares/invitations/bulk` — the one path that opens a direct share. Recent recipients come only from registered accounts linked to the caller's own share history, once per account, and never from a user directory; unresolved email invitations are not suggestions. Bulk sharing is a permission gate in front of `ComicShareService::inviteMany()` and creates one ordinary `ComicShare` per comic. See [Privacy: registered users are never discoverable](#privacy-registered-users-are-never-discoverable)
 - **Explicit Promotion**: `ExplicitContentPromoter.php` marks selected comics 18+ from inside the share flow, in the same unit of work as the share. It only ever promotes — an unticked box is the absence of a claim, not a claim that the comic is fine. It returns its audit records rather than writing them, so the service owning the transaction emits them only once the commit has made them true
 - **Lookup Flood Guard**: `IdentifierLookupGuard.php` charges every attempt to turn an identifier into a person *before* the repository is asked, so an exhausted caller cannot still resolve the identifiers that happen to be real. See [Why this is not a user directory](#why-this-is-not-a-user-directory)
 - **Tombstones**: Deleting a comic nulls the relationship and records `unavailableAt` plus a `tombstoneReason`, so recipients are told why a comic disappeared. They are recipient-only — the owner caused the deletion, has no comic left to manage, and the comic leaves their sharing list entirely
-- **Email Notifications**: Shares commit first; `ShareInvitationNotification` is then queued carrying share ids and nothing else, and `ShareInvitationNotificationHandler` reloads the relationships and mints the links as it writes the mail. A bulk share sends one grouped email, so twenty comics are not twenty messages. See [Notification is a notice, not a condition](#notification-is-a-notice-not-a-condition)
+- **Email Notifications**: Shares commit first; `ShareInvitationNotification` is then queued carrying share ids and nothing else, and `ShareInvitationNotificationHandler` reloads the relationships and mints the links. `ComicShareInvitationMailer` alone renders and transports the single, grouped, and folder notices, while `ComicShareService` remains responsible for token and relationship state. A bulk share sends one grouped email, so twenty comics are not twenty messages. See [Notification is a notice, not a condition](#notification-is-a-notice-not-a-condition)
 - **Cleanup Command**: `CleanupExpiredSharesCommand` deletes pending invitations that expired unanswered, content codes that have been dead for over a month, and shares revoked more than a month ago (`ComicShare::RETENTION_AFTER_REVOCATION`, measured from `revokedAt` on the same clock as dead codes). The work itself is in `ExpiredShareCleanupService`, because an administrator can run the same sweep from the admin page and a deletion rule that exists twice will eventually disagree with itself
 - **Admin Sharing Codes**: `AdminShareCodeController.php` under `/api/admin/sharing-codes` — a paginated, filterable view of every issued content code, forced revocation, and a manual run of the retention sweep. It can never show a code, take back a redeemed comic, or delete a live record
 
@@ -93,13 +102,12 @@ lives in [`docs/`](docs/):
 - **CreateUserCommand**: Creates regular users after applying the shared password policy (`app:create-user`)
 - **CreateAdminUserCommand**: Creates admin users after applying the shared password policy (`app:create-admin-user`)
 - **ImportComicsCommand**: Imports comics from a directory (`app:import-comics`)
-- **CleanupComicsCommand**: Cleans up orphaned comic files and cover images (`app:cleanup-comics`)
+- **CleanupComicsCommand**: Moves orphaned comic files and cover images to quarantine, for 7 days (`app:cleanup-comics`)
 - **SetupUploadDirectoriesCommand**: Sets up necessary directories for uploads (`app:setup-upload-directories`)
-- **GenerateSampleDataCommand**: Generates sample data for testing (`app:generate-sample-data`)
 - **TestApiEndpointsCommand**: Tests API endpoints for registration and login (`app:test-api-endpoints`)
 - **DropboxSyncCommand**: Syncs comics from Dropbox for all connected users (`app:dropbox-sync`)
 - **CleanupLogsCommand**: Deletes daily log files past their retention period (`app:cleanup-logs`)
-- **CleanupPersonalDataCommand**: Removes expired audit rows, spent tokens and unverified accounts (`app:cleanup-personal-data`)
+- **CleanupPersonalDataCommand**: Removes expired audit rows, spent tokens, accounts still unverified when it reaches them, quarantined files past retention and abandoned staged uploads (`app:cleanup-personal-data`)
 - **CleanupExpiredSharesCommand**: Removes unanswered invitations, long-dead sharing codes and long-revoked shares (`app:cleanup-expired-shares`)
 - **CleanupContentReportsCommand**: Removes closed/rejected reports past retention, never one on legal hold (`app:cleanup-content-reports`)
 - **ComicFormatsCheckCommand**: Reports which source formats this host can actually serve, and exits non-zero when an enabled one is unserviceable (`app:comic-formats:check`)
@@ -132,6 +140,9 @@ Full guide, including retention, alert thresholds and the rules for adding an ev
 - **Authentication Pages**: Login and registration implemented in `Login.jsx`
 - **Password Reset**: Forgot password and reset password pages implemented in `ForgotPassword.jsx` and `ResetPassword.jsx`
 - **Dashboard**: Comic library view implemented in `Dashboard.jsx`
+- **Scroll Surfaces**: Native scroll areas use slim, rounded, theme-aware scrollbars with transparent tracks and a clearer hover state. See [mobile-interface.md](docs/mobile-interface.md).
+- **Library Request Ownership**: `useLibrarySearch` reloads only when the active library location changes; completion of an unrelated folder-tree request cannot duplicate the main collection request. `TagProvider` owns one account-scoped cache and one in-flight request per tag context, so dashboard controls share the prefetch instead of issuing the same request twice and a previous account's tags are never exposed during an account change.
+- **Settings Boundaries**: `UserSettings.jsx` only composes the page. Personal-tag CRUD, conversion-tool downloads, OAuth callback notices, and privacy/account deletion each live in their own focused component or hook with direct behavior tests.
 
 #### ✅ Comic Reader
 - **Reading Interface**: Core reading functionality implemented in `ComicReader.jsx`
@@ -143,15 +154,16 @@ Full guide, including retention, alert thresholds and the rules for adding an ev
 
 #### ✅ Admin Interface
 - **Admin Dashboard**: Implemented in `AdminDashboard.jsx`, now includes a loading indicator during user authentication.
-- **Admin Users Management**: Enhanced UI in `AdminUsersList.jsx` for managing user roles (e.g., ensuring `ROLE_USER` persistence, clearer role assignment).
+- **Admin Users Management**: Enhanced UI in `AdminUsersList.jsx` for managing user roles (e.g., ensuring `ROLE_USER` persistence, clearer role assignment). Pending-account verification actions stay icon-sized so the complete actions column remains visible in the desktop table.
 - **Admin Comics List**: Improved tag display in `AdminComicsList.jsx` to correctly handle various tag data formats.
 - **Admin Tags List**: UI refinements in `AdminTagsList.jsx` for tag creation and editing dialogs.
+- **Admin Table Filters**: Free-text column filters on server-paged tables fetch fuzzy suggestions from the full database after three characters, abort stale keyup requests, and query only indexed, allow-listed fields. See [admin-table-controls.md](docs/admin-table-controls.md).
 
 #### ✅ Comic Upload
 - **Upload Comic**: Comic upload interface implemented in `UploadComic.jsx` with chunked upload support, progress tracking, and tag management
 
 #### ✅ Comic Sharing
-- **Sharing Page**: `Sharing.jsx` at `/sharing` — where shares are both started and managed, with "Shared with me" and "Shared by me" tabs for invitations, access and tombstones. "Shared by me" is paged by comic with the same pager the admin tables use, and each finished share (revoked, declined or lapsed) offers a **Delete** to clear its record before the retention sweep would
+- **Sharing Page**: `Sharing.jsx` at `/sharing` — where shares are both started and managed through matching server-backed **Shared with me** and **Shared by me** tables. Each table searches and filters the full history, sorts by its data columns, and supports current-page or shift-range selection. Recipients retain invitation, age-gate, reading, collection and unavailable-history actions; owners can bulk-revoke live grants and bulk-delete finished records. See [sharing-management.md](docs/sharing-management.md)
 - **Share Comics Dialog**: `ShareComicsDialog.jsx` is the *one* share workflow, opened from a grid card, from a table selection and from the Sharing page alike. It offers **Direct** (name a person by username, `U-` code, address, or somebody shared with before) or **Code** (a `C-` for one comic, a `G-` for two to twenty, decided from the selection rather than asked), carries the 18+ decision inline, and lists no registered users and searches none. What differs between entry points is only what is already chosen when it opens
 - **Sharing Codes Card**: `SharingCodesCard.jsx` on `/sharing` — the account's username and `U-` code with copy and **Replace** actions (the latter behind a confirmation, since the old code breaks everywhere at once), one redeem field that dispatches on the prefix, and the list of content codes handed out with the server's own `expiresAt` and a **Withdraw** action on each live one
 - **Admin User Code Rotation**: `AdminUserDetails.jsx` can replace a user's `U-` code on their behalf, behind a confirmation. The new code is never shown to the administrator — the user reads it off their own Sharing page
@@ -159,13 +171,13 @@ Full guide, including retention, alert thresholds and the rules for adding an ev
 - **Registration**: `Login.jsx` proposes a generated username with a **Generate another** button, because a public handle is the one field nobody arrives at a signup form having decided on. It can be edited, and the unique index rather than the availability check is what finally rules
 - **Invitation Preview**: `ShareInvitation.jsx` at `/share/invitation/:token` loads the invitation through a safe `GET` and only accepts or declines on a button press
 - **Pending Shares Alert**: `PendingSharesAlert.jsx`, now a one-line prompt on the dashboard rather than a card per invitation
-- **Sharing Hooks**: `use-sharing.jsx` — `SharingProvider` holds the pending count for the header badge and the dashboard alert; `useSharingLists` loads both halves of the Sharing page and owns which page of "Shared by me" is being looked at, falling back to the last page that exists when the one on screen is deleted out from under it
+- **Sharing Hooks**: `use-sharing.jsx` — `SharingProvider` holds the pending count for the header badge and the dashboard alert; `useSharingLists` loads both halves of the Sharing page and owns the paged owner table's debounced search and request identity, falling back to the last page that exists when the one on screen is deleted out from under it
 - **Sharing Helpers**: `lib/sharing.js` holds the classification and wording rules, covered by `lib/sharing.test.js`
 - **Collection Integration**: Accepted shares appear in the normal collection with a "Shared by …" badge, an `All | Mine | Shared with me` filter, and owner actions hidden
 
 #### ✅ Dropbox Integration
 - **Dropbox Import Page**: Complete UI in `DropboxSyncPage.jsx` for managing Dropbox connection and individual imports
-- **Connection Status**: Real-time detection of Dropbox connection status with proper OAuth scopes
+- **Connection Status**: Fast local connection state with an explicit retry state when the status request fails
 - **File Management**: Display of Dropbox files with accurate import status indicators
 - **Individual Import**: UI for importing specific comics with individual import buttons and loading states
 - **Smart Status Detection**: Accurately shows which files have been imported to prevent duplicates
@@ -211,7 +223,8 @@ the row, enforced by a unique index on `(comic_id, recipient_email_normalized)`.
   explicitContentSnapshot**: refreshed whenever an invitation is issued, so a
   tombstone can still name what it was — and still know that what it names was
   18+, which is why deleting a comic cannot leak the title an unconfirmed age
-  gate was holding back
+  gate was holding back. The owner's name falls back to `@username`, never to the
+  address: recipients and invitation-link previews both read this snapshot
 - **senderResponsibilityAcceptedAt / adultConfirmedAt**: the two acknowledgements
   this relationship records, both server-generated. See
   [Explicit content and the 18+ gate](#explicit-content-and-the-18-gate)
@@ -231,7 +244,11 @@ the people who lost access, so `findAllForOwner()` excludes it and the comic
 leaves the owner's **Shared by me** list completely — they caused the deletion,
 were warned about its reach beforehand, and have nothing left to manage. The
 personal-data export uses `findAllForOwnerIncludingTombstones()` instead,
-because an export describes what is stored rather than what a page shows.
+because an export describes what is stored rather than what a page shows. What
+it says about a share still comes from `ComicShareSerializer`, so it withholds what
+the Sharing page withholds: a recipient's address the owner was never given, and
+the id and title of a comic the recipient has not passed the age gate for. The
+same gate covers that comic's reading progress and folder placement.
 
 For the same reason, re-inviting somebody after a deletion starts a *fresh*
 relationship rather than resurrecting the tombstone: re-pointing it at a
@@ -394,6 +411,13 @@ own; a comic added to the folder afterwards is not shared by it. Nothing about
 the folder survives into the relationships, and the recipient never sees the
 owner's tree — they file what they accept wherever they like.
 
+The emailed link is one token anchored to one of those grants, and it answers for
+every grant still on offer. Withdrawing the anchor, by revocation, by deleting its
+comic or from the admin table, moves the token to another pending grant
+(`ComicShareService::passInvitationLinkOn()`), and the link dies only with the
+last of them. A withdrawn grant also leaves the link's preview, so its age gate
+does not stand in front of the comics that remain.
+
 | Rule | Value | Why |
 |---|---|---|
 | Comics per folder share | 200 (`MAX_FOLDER_COMICS`) | Somebody pointing at "DragonBall" means all of it; a cap of 20 would ask them to do by hand the thing they wanted one click for |
@@ -448,7 +472,7 @@ The dialog picks owned comics (`GET /api/comics?ownership=mine`, filtered again 
 
 | Endpoint | Returns |
 |---|---|
-| `GET /api/shares/recent-recipients` | up to 20 recipients this owner has shared with before, most recent first — registered ones by username |
+| `GET /api/shares/recent-recipients` | up to 20 registered accounts linked to this owner's prior shares, ordered by the latest time the owner shared with each account (including a reopened relationship) and once per account, by current username; unresolved email invitations are omitted |
 | `POST /api/shares/invitations/bulk` | a per-comic result for up to 20 comics — `created`, `skipped`, `rate_limited` or `failed`. A comic the caller cannot share refuses the **whole batch** before this point |
 
 `SharingWorkflowService` is only the permission gate: it resolves each id, asks
@@ -756,6 +780,17 @@ somebody who has no use of their own. Judging the count first hands a `404` to
 the one person who definitely redeemed the code successfully, which is what a
 double-click on a one-use code looks like from the inside.
 
+A replay only reports. It changes no share, so it cannot reopen one the owner
+revoked or recreate one whose record was deleted; a comic the account no longer
+has comes back as `no_longer_held` and counts as neither claimed nor held.
+
+**A revocation outranks any older code.** A first redemption of a different code
+that was minted before the owner revoked this recipient is refused with a `409`,
+and spends no use. A code minted after the revocation is a fresh offer and may
+reopen the row. The rule reads the revoked row, so it stops applying once that
+row is deleted from either side's history or by the retention sweep; an owner who
+wants an older code dead for good withdraws it.
+
 **Overlap is ordinary.** A recipient who already holds part of a group keeps
 those relationships and gains the missing ones, and the response distinguishes
 what was newly added from what was already theirs.
@@ -778,7 +813,7 @@ are ordinary relationships and outlive it entirely.
 |---|---|
 | `POST /api/shares/comic-codes` | mint a `C-` over exactly one comic the owner may share |
 | `POST /api/shares/group-codes` | mint a `G-` over a package of 2–20 |
-| `GET /api/shares/content-codes` | list codes handed out, live and dead — never the codes themselves |
+| `GET /api/shares/content-codes` | list every outstanding code and the newest 30 dead ones — never the codes themselves |
 | `GET /api/shares/content-codes/{id}/reveal` | let the owner read one code again; rate-limited, audited, and available for dead codes where an encrypted copy exists |
 | `DELETE /api/shares/content-codes/{id}` | withdraw one |
 | `POST /api/shares/content-codes/redeem` | redeem either kind; the prefix decides |
@@ -1130,7 +1165,9 @@ from users' Dropbox accounts to the server.
 
 #### Environment Variables
 
-The Dropbox integration is fully configurable via environment variables in `backend/.env`:
+The Dropbox integration is fully configurable via environment variables. Keep
+real credentials in the ignored `backend/.env.local`; the committed
+`backend/.env` contains safe development defaults:
 
 ```env
 # =============================================================================
@@ -1156,11 +1193,12 @@ DROPBOX_SYNC_LIMIT=10
 DROPBOX_RATE_LIMIT=60
 ```
 
-The production deployment templates and scripts default `DROPBOX_APP_FOLDER` to
-`/`. The committed local-development `backend/.env` currently uses
-`/Apps/StarbugStoneComics`, which Dropbox treats as a literal path and therefore
-only suits a Full Dropbox app; override it with `/` when developing against an
-App folder app.
+All shipped environments default `DROPBOX_APP_FOLDER` to `/`. With App folder
+access, Dropbox maps that API root to the app-specific folder it created; the
+visible `/Apps/<app-name>` path must not be repeated in the API configuration.
+Leaving either credential empty disables the optional integration. The status
+API publishes that outcome, the interface explains it without offering a dead
+OAuth action, and the connect endpoint also fails closed with HTTP 503.
 
 #### Services Configuration
 
@@ -1173,10 +1211,13 @@ parameters:
     dropbox_rate_limit: '%env(int:DROPBOX_RATE_LIMIT)%'
 
 services:
+    App\Service\DropboxConfiguration:
+        arguments:
+            $appKey: '%env(DROPBOX_APP_KEY)%'
+            $appSecret: '%env(DROPBOX_APP_SECRET)%'
+
     App\Controller\DropboxController:
         arguments:
-            $dropboxAppKey: '%env(DROPBOX_APP_KEY)%'
-            $dropboxAppSecret: '%env(DROPBOX_APP_SECRET)%'
             $dropboxRedirectUri: '%env(DROPBOX_REDIRECT_URI)%'
             $dropboxSyncLimit: '%dropbox_sync_limit%'
 
@@ -1189,8 +1230,7 @@ services:
 
 **Required Permissions:**
 - `files.content.read` - Required for downloading CBZ files
-- `files.content.write` - Requested by the current OAuth controller
-- `account_info.read` - Required for connection status and account display
+- `files.metadata.read` - Required for listing the import folder and its subfolders
 
 **App Configuration:**
 - **Access Type**: "App folder" (recommended) or "Full Dropbox"
@@ -1241,7 +1281,7 @@ uploads/comics/
 
 - `GET /api/dropbox/connect` - Initiate OAuth flow
 - `GET /api/dropbox/callback` - Handle OAuth callback
-- `GET /api/dropbox/status` - Check connection status and user info
+- `GET /api/dropbox/status` - Return configured and locally stored connection state without waiting on Dropbox
 - `POST /api/dropbox/disconnect` - Remove Dropbox connection
 - `GET /api/dropbox/files` - List enabled comic source files in Dropbox with import status
 - `POST /api/dropbox/import` - Import one listed file
@@ -1250,6 +1290,12 @@ uploads/comics/
 ### Background Sync Command
 
 The `app:dropbox-sync` command provides automated syncing capabilities with configurable defaults:
+
+Both access-token and refresh-token-only connections are selected. The refresh
+token is the durable credential, and the client mints a replacement access
+token when a scheduled import needs one. `dropboxLastSyncedAt` advances only
+after a run finishes with no connection or file errors, so a failed attempt is
+never presented as the latest successful import.
 
 ```bash
 # Basic usage (uses DROPBOX_SYNC_LIMIT from .env, default: 10 files per user)
@@ -1305,8 +1351,8 @@ Can be scheduled to run automatically with various strategies:
 ### Frontend Integration
 
 - **Dropbox Import Page**: Complete management interface at `/dropbox-sync`
-- **Connection Status**: Real-time status detection and user info display
-- **File Listing**: Shows Dropbox files with import status indicators
+- **Connection Status**: Local status renders immediately; a failed status request gets a retry action and is never misreported as an unconfigured server
+- **File Listing**: Loads independently with its own progress state, responsive actions, and import status indicators
 - **Manual Import**: One-click import with progress feedback
 - **Dashboard Integration**: Dedicated "Dropbox" tab for imported comics
 - **Navigation**: Header includes a link to the Dropbox Import page
@@ -1381,13 +1427,13 @@ MyComics/
 
 **1. Permission Denied Error**
 ```
-Your app (ID: XXXXXXX) is not permitted to access this endpoint because it does not have the required scope 'account_info.read'
+Your app (ID: XXXXXXX) is not permitted to access this endpoint because it does not have the required scope 'files.metadata.read'
 ```
 **Solution**: Enable required scopes in Dropbox App Console:
 - Go to https://www.dropbox.com/developers/apps
 - Select your app → Permissions tab
 - Enable the scopes requested by `DropboxController`: `files.content.read`,
-  `files.content.write`, `account_info.read`
+  `files.metadata.read`
 
 **2. Redirect URI Mismatch**
 ```
@@ -1431,12 +1477,19 @@ composer dump-autoload
 
 **Login rate limiting**: `POST /api/login` allows five attempts per fifteen
 minutes. It is controlled by `LOGIN_RATE_LIMIT_ENABLED`, which is on unless set
-to `0` — the committed `backend/.env` sets `0` because development signs the
-same accounts in repeatedly from one Docker IP. It is deliberately its own
+to `0` — the committed `backend/.env` sets `1`, and only `backend/.env.dev` and
+`backend/.env.test` set `0`, because development and the test suite sign the
+same accounts in repeatedly from one address. It is deliberately its own
 setting rather than a reading of `APP_ENV`: a staging host is reachable from the
 internet whatever it calls its environment. If a login appears to hang locally,
 clear the bucket with
 `docker compose exec php php bin/console cache:pool:clear cache.rate_limiter`.
+
+Protected frontend routes retain the complete local path, query string and
+fragment when they send a signed-out visitor to `/login`, then return there
+after authentication. Redirect values are restricted to same-origin paths;
+absolute, protocol-relative, backslash and control-character forms fall back to
+`/dashboard`.
 
 **Check Logs**: Monitor Symfony logs for detailed error information:
 ```bash
@@ -1584,7 +1637,11 @@ documented in their own pages under `docs/`.
   `IS_AUTHENTICATED_FULLY`; refreshes the session and returns the user.
 - `POST /api/forgot-password` - Request a password reset email
 - `GET /api/reset-password/validate/{token}` - Validate a password reset token
-- `POST /api/reset-password/reset/{token}` - Reset password with a valid token
+- `POST /api/reset-password/reset/{token}` - Reset password with a valid token.
+  Every password change revokes all of the account's outstanding reset links in
+  the same transaction: this route, an administrator's `PUT /api/users/{id}`, and
+  `app:reset-user-password`. Accounts other than administrators have no signed-in
+  password form, so this route is also how they change their own.
 
 #### Comics
 - `GET /api/comics` - Get all comics for the current user
@@ -1731,10 +1788,18 @@ If emails aren't appearing in Mailpit:
 ### Testing the Current Implementation
 
 ### Test Users
+
 Test users are created for development and testing purposes. Their credentials are stored in `passwords.txt` (which is in `.gitignore`):
+
 - Admin user: `testadmin@example.com` with password `AdminPass123!`
 - Regular user: `testuser1@example.com` with password `UserPass123!`
 - Regular user: `testuser2@example.com` with password `UserPass123!`
+
+### Demo fixtures
+
+The repeatable development fixtures provide six documented accounts and a
+multi-user library. See [Local demo fixtures](docs/demo-fixtures.md) for the
+load command, credentials, and the states represented in the dataset.
 
 ### Automated Test Suites
 
@@ -1777,9 +1842,6 @@ You can test the current implementation using the following commands:
 ```sh
 # Test API endpoints (registration and login)
 docker compose exec php bin/console app:test-api-endpoints
-
-# Generate sample data for testing
-docker compose exec php bin/console app:generate-sample-data --force
 
 # Import comics from a directory
 docker compose exec php bin/console app:import-comics /path/to/comics testuser1@example.com
@@ -1872,26 +1934,32 @@ no debug panel.
 
 ### Setup
 1. Clone the repository
-2. Start the Docker containers:
+2. Write this checkout's `.env` — Compose project name, ports, and the UID the
+   containers run as. Once per clone or worktree; see
+   [docs/local-docker-environment.md](docs/local-docker-environment.md):
+   ```sh
+   scripts/dev-env.sh
+   ```
+3. Start the Docker containers:
    ```sh
    docker compose up -d --build
    ```
-3. Install backend dependencies and create the schema:
+4. Install backend dependencies and create the schema:
    ```sh
    docker compose exec php composer install
    docker compose exec php php bin/console doctrine:database:create --if-not-exists
    docker compose exec php php bin/console doctrine:migrations:migrate --no-interaction
    ```
-4. Set up the upload directories:
+5. Set up the upload directories:
    ```sh
    docker compose exec php bin/console app:setup-upload-directories
    ```
-5. Create test users:
+6. Create test users:
    ```sh
    docker compose exec php bin/console app:create-admin-user testadmin@example.com AdminPass123!
    docker compose exec php bin/console app:create-user testuser1@example.com UserPass123!
    ```
-6. Import comics (optional):
+7. Import comics (optional):
    ```sh
    docker compose exec php bin/console app:import-comics /path/to/comics testuser1@example.com
    ```
@@ -1908,7 +1976,7 @@ The frontend React application is now served directly by a dedicated Vite develo
 **Key Details:**
 *   **Access URL:** To view and interact with the live-reloading frontend, open your browser to **`http://localhost:3001`**.
 *   **Live Reload / HMR:** When you make changes to files within the `./frontend/src` directory on your host machine, the Vite server inside the `frontend_dev` container will automatically detect these changes, rebuild the necessary parts of the application, and push updates to your browser, often without a full page refresh.
-*   **Automatic Dependency Installation:** The `frontend_dev` service automatically runs `npm install` when it starts, ensuring all frontend dependencies are up-to-date based on `package.json` and `package-lock.json`. You generally do not need to run `npm install` manually in the `frontend` directory unless you are specifically managing dependencies before restarting the Docker services.
+*   **Deterministic Dependency Installation:** The `frontend_dev` service automatically runs `npm ci` when it starts, installing exactly what `package-lock.json` records without rewriting the tracked lockfile. Run `npm install` on the host only when intentionally changing dependencies and their lockfile.
 *   **Role of `nginx` service (Port 8080):** The original `nginx` service (accessible at `http://localhost:8080` or your `${NGINX_PORT}`) continues to be responsible for:
     *   Proxying API requests (e.g., `/api/...`) to the backend PHP service. The Vite dev server on port 3001 is configured to route its API calls to this Nginx service.
     *   Serving a static build of the frontend if you were to build it for production (e.g., via `npm run build` results). For development, port 3001 is primary.
@@ -1945,9 +2013,13 @@ These are decisions that keep being rediscovered, not a backlog.
    No endpoint reimplements ownership; see
    [docs/comic-access.md](docs/comic-access.md).
 
-5. **Every change ships with tests.** See `AGENTS.md` — this is a hard rule, and
-   the suites under [Automated Test Suites](#automated-test-suites) plus the CI
-   gates in [README.md](README.md#continuous-integration) are what enforce it.
+5. **Verify the behaviour that changes.** New or changed behaviour needs
+   meaningful automated coverage, and bug fixes need regression coverage.
+   Existing tests may cover behaviour-preserving edits; documentation-only
+   changes need content and link checks. Run relevant checks locally and
+   require all CI gates to pass before merge. See [AGENTS.md](AGENTS.md) for
+   the working policy and [Development tooling](docs/development-tooling.md)
+   for the checks, including coverage, dead-code, and duplication ratchets.
 
 ## Troubleshooting
 
@@ -1979,57 +2051,55 @@ The frontend development server may not detect file changes properly when runnin
 - No file change detection messages in the frontend_dev container logs
 
 **Solutions:**
-Update the `frontend_dev` service in `docker-compose.yml` with the following configuration:
+`frontend_dev` already carries the settings this needs — `CHOKIDAR_USEPOLLING`
+and `WATCHPACK_POLLING` for polling-based detection, `--host 0.0.0.0 --force`
+on the Vite command, and an anonymous volume over `/app/node_modules` so the
+container's dependency tree is not masked by the host's. If changes still go
+unnoticed, confirm the container is mounting *this* checkout rather than
+another one's:
 
-```yaml
-frontend_dev:
-  image: node:${NODE_VERSION:-18}-alpine
-  container_name: ${COMPOSE_PROJECT_NAME:-cbz_reader}_frontend_dev
-  volumes:
-    - ./frontend:/app
-    - /app/node_modules
-  working_dir: /app
-  command: sh -c "npm install && npm run dev -- --host 0.0.0.0 --force"
-  ports:
-    - "3001:3000"
-  networks:
-    - app_network
-  depends_on:
-    - nginx
-  environment:
-    - NODE_ENV=development
-    - CHOKIDAR_USEPOLLING=true
-    - WATCHPACK_POLLING=true
+```sh
+docker inspect "$(docker compose ps -q frontend_dev)" --format '{{range .Mounts}}{{.Source}}{{"\n"}}{{end}}'
 ```
 
-Key changes:
-- Added volume mount for `/app/node_modules` to prevent it from being overwritten
-- Enabled file polling with `CHOKIDAR_USEPOLLING` and `WATCHPACK_POLLING` environment variables
-- Added `--host 0.0.0.0` and `--force` flags to the Vite dev command
+See [docs/local-docker-environment.md](docs/local-docker-environment.md).
+
+### Permission errors on generated files
+
+**Symptoms:**
+- `composer install`, `cache:clear` or `git clean` fails with "Permission denied"
+- Files under `backend/var/`, `backend/vendor/` or `frontend/coverage/` are owned by `root` or by uid 33
+- A test fails on code that does not match your working tree
+
+**Solutions:**
+Containers run as your host UID/GID, so this should not recur. To repair a
+checkout that predates that change, and to confirm each checkout owns its own
+stack:
+
+```sh
+scripts/dev-env.sh          # per-checkout project name, ports, UID
+scripts/fix-ownership.sh    # reclaim root-owned files, no sudo needed
+```
+
+Both are documented in
+[docs/local-docker-environment.md](docs/local-docker-environment.md).
 
 ## Production Deployment
 
-Automatic staging/production setup, safety invariants, operator checklist and
-rollback procedure are documented in
-[docs/continuous-deployment.md](docs/continuous-deployment.md).
+### O2Switch continuous deployment
 
-### Validated continuous deployment
-
-`.github/workflows/build-frontend.yml` builds, lints, tests and audits both
-halves of the application. Pull requests validate only. Successful pushes to
-`develop` and `main` reuse that run's frontend artifact and invoke the same
-backup-gated server transaction for staging and production respectively. The
-workflow is inert and fails closed until both GitHub Environments and the
-host-side identity markers are configured.
+**Deploy O2Switch** runs all application checks before deploying `develop` to
+staging or `main` to production. Pull requests validate only. Frontend and
+backend ship together through the backup-gated SSH release path. See the
+[environment setup and staging-first rollout](docs/continuous-deployment.md).
 
 ### How a release actually goes out
 
-Three supported paths, all driven by the repository release scripts and gated
-on a verified backup:
+Two supported paths, both driven from `scripts/` and both gated on a verified
+backup:
 
 | Path | Guide | Use when |
 |---|---|---|
-| Automatic O2Switch CD | [docs/continuous-deployment.md](docs/continuous-deployment.md) | Normal `develop` staging and `main` production releases |
 | SSH + Git | [SSH-deploy.md](SSH-deploy.md) | The server has SSH and Git access — a VPS |
 | FTP/FTPS packages | [deploy.md](deploy.md) | Shared hosting with no shell |
 
@@ -2056,9 +2126,8 @@ removed. See the production checklist in
 
 ### Before every release
 
-1. Verify the configured backup command remains healthy and has capacity; the
-   automatic transaction runs it and requires success before changing code.
-2. Regularly restore-test both the database and `backend/public/uploads/` backup.
+1. Verify a current database backup.
+2. Verify a current `backend/public/uploads/` backup.
 3. Confirm the backed-up `APP_DATA_KEY` matches production.
 4. Confirm the release checkout is clean, committed, and matches `origin/main`.
 5. Build and deploy frontend and backend as one release.
@@ -2070,11 +2139,14 @@ Never deploy only `frontend/dist`.
 
 ### Branching
 
-- Branch from `main`. Never commit to `main` directly.
-- `develop` is the integration branch: work that wants manual testing on a real
-  deployment lands there first and reaches `main` as one merge. CI validates
-  pull requests into it, and pushes to it, for exactly that reason.
-- `main` reflects the production state.
+- Branch ongoing feature, fix, and documentation work from fetched
+  `origin/develop`, and target `develop` with its pull request. Never commit to
+  either protected branch directly.
+- `develop` is the integration source of truth: work that wants manual testing
+  on a real deployment lands there first and reaches `main` as one deliberate
+  release merge.
+- `main` reflects the production state; urgent production hotfixes branch from
+  it and are brought back into `develop` through a separate pull request.
 
 ### Scheduled maintenance
 

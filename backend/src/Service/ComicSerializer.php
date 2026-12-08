@@ -91,7 +91,8 @@ class ComicSerializer
             return null;
         }
 
-        return sprintf('/api/comics/cover/%d/%d/%s', $ownerId, $comic->getId(), basename($coverPath));
+        // A new URL bypasses year-long browser entries containing original scans.
+        return sprintf('/api/comics/cover/%d/%d/%s?size=800&v=%d', $ownerId, $comic->getId(), basename($coverPath), PageDerivativeService::RENDER_VERSION);
     }
 
     /**
@@ -159,7 +160,7 @@ class ComicSerializer
             ),
             'readingProgress' => $progress ? [
                 'currentPage' => $progress->getCurrentPage(),
-                'lastReadAt' => $progress->getLastReadAt()?->format('c'),
+                'lastReadAt' => $progress->getLastReadAt()->format('c'),
                 'completed' => $progress->isCompleted(),
                 // Lets a reader continue the revision sequence across sessions
                 // instead of restarting below the stored value.
@@ -194,9 +195,15 @@ class ComicSerializer
         if ($includeOwner) {
             $data['owner'] = [
                 'id' => $owner?->getId(),
-                'email' => $owner?->getEmail(),
                 'name' => $owner?->getName(),
             ];
+
+            // Private to the account and the people who run the service. Anybody
+            // who redeems a code can read this comic, and a code says nothing
+            // about who issued it.
+            if ($isOwner || $isAdmin) {
+                $data['owner']['email'] = $owner?->getEmail();
+            }
         }
 
         return $data;

@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { api, UNAUTHORIZED_EVENT } from "@/lib/api";
 import { logger } from "@/lib/logger";
 import sessionManager from "@/lib/session-manager";
@@ -9,18 +9,23 @@ export function AuthProvider({ children }) {
   const [user, setUser] = useState(null);
   const [loading, setLoading] = useState(true);
   const [sessionExpired, setSessionExpired] = useState(false);
+  const sessionRevision = useRef(0);
 
   const clearClientSession = useCallback(() => {
+    sessionRevision.current += 1;
     setUser(null);
   }, []);
 
   const checkAuth = useCallback(async () => {
+    const revision = ++sessionRevision.current;
     try {
       const data = await api.get("/api/me", { notifyUnauthorized: false });
+      if (revision !== sessionRevision.current) return false;
       const authenticatedUser = data?.user ?? null;
       setUser(authenticatedUser);
       return Boolean(authenticatedUser);
     } catch (error) {
+      if (revision !== sessionRevision.current) return false;
       logger.warn("Authentication check failed:", error.message);
       clearClientSession();
       return false;
@@ -34,7 +39,7 @@ export function AuthProvider({ children }) {
       if (active) setLoading(false);
     };
     validateSession();
-    return () => { active = false; };
+    return () => { active = false; sessionRevision.current += 1; };
   }, [checkAuth]);
 
   useEffect(() => {
@@ -47,10 +52,13 @@ export function AuthProvider({ children }) {
   }, [clearClientSession]);
 
   const login = useCallback(async (email, password) => {
+    const revision = ++sessionRevision.current;
     try {
       const data = await api.post("/api/login", { email, password }, { notifyUnauthorized: false });
-      setUser(data.user);
-      setSessionExpired(false);
+      if (revision === sessionRevision.current) {
+        setUser(data.user);
+        setSessionExpired(false);
+      }
       return data;
     } catch (error) {
       if (error.status === 403 && error.data?.requiresVerification) {
@@ -70,17 +78,35 @@ export function AuthProvider({ children }) {
     )
   ), []);
 
-  const logout = useCallback(async () => {
+  // For when the server has already ended the session, as deleting the account
+  // does. Everything else signs out through logout(), which asks it to.
+  const endClientSession = useCallback(() => {
     sessionManager.stop();
     setSessionExpired(false);
     clearClientSession();
+  }, [clearClientSession]);
+
+  /**
+   * Rejects, and leaves the account signed in here, when the server may still
+   * hold the session: on a shared computer, looking signed out while the session
+   * stays valid is worse than a sign-out that visibly did not work.
+   */
+  const logout = useCallback(async () => {
+    // Whatever a check or login in flight says about the session is out of date.
+    sessionRevision.current += 1;
 
     try {
       await api.post("/api/logout", {}, { notifyUnauthorized: false });
     } catch (error) {
-      logger.warn("Logout request failed after clearing the local session:", error.message);
+      // 401 is the server saying there is no session left to end.
+      if (error.status !== 401) {
+        logger.warn("Logout request failed; the session is still signed in:", error.message);
+        throw error;
+      }
     }
-  }, [clearClientSession]);
+
+    endClientSession();
+  }, [endClientSession]);
 
   useEffect(() => {
     if (user) {
@@ -97,7 +123,9 @@ export function AuthProvider({ children }) {
   }, [clearClientSession, user]);
 
   const refreshSession = useCallback(async () => {
+    const revision = sessionRevision.current;
     const valid = await sessionManager.forceSessionCheck();
+    if (revision !== sessionRevision.current) return false;
     if (!valid) clearClientSession();
     return valid;
   }, [clearClientSession]);
@@ -108,13 +136,14 @@ export function AuthProvider({ children }) {
     login,
     register,
     logout,
+    endClientSession,
     checkAuth,
     isAuthenticated: Boolean(user),
     // UI convenience only; the API remains the authorization boundary.
     isAdmin: Boolean(user?.roles?.includes("ROLE_ADMIN")),
     sessionExpired,
     refreshSession,
-  }), [checkAuth, loading, login, logout, refreshSession, register, sessionExpired, user]);
+  }), [checkAuth, endClientSession, loading, login, logout, refreshSession, register, sessionExpired, user]);
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }

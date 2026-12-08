@@ -95,6 +95,17 @@ final class AdminPaginationTest extends AbstractApiTestCase
         self::assertGreaterThanOrEqual(1, $payload['pagination']['limit']);
     }
 
+    public function testAnExtremePageReturnsAnEmptyListInsteadOfAServerError(): void
+    {
+        $this->createAndLoginAdmin();
+
+        $payload = $this->getJson('/api/users?page='.PHP_INT_MAX.'&limit=100');
+
+        self::assertResponseIsSuccessful();
+        self::assertSame([], $payload['items']);
+        self::assertSame(1, $payload['pagination']['totalItems']);
+    }
+
     public function testUserListPastTheLastPageIsEmptyButStillReportsTheTotal(): void
     {
         $this->createAndLoginAdmin();
@@ -361,6 +372,19 @@ final class AdminPaginationTest extends AbstractApiTestCase
         self::assertResponseIsSuccessful();
         self::assertFalse($payload['user']['dropboxConnected']);
         self::assertArrayHasKey('comicCount', $payload['user']);
+    }
+
+    public function testUserDetailReportsARefreshOnlyDropboxConnection(): void
+    {
+        $this->createAndLoginAdmin();
+        $target = UserFactory::createOne();
+        $target->setDropboxRefreshToken('stored-refresh-token');
+        self::getContainer()->get('doctrine')->getManager()->flush();
+
+        $payload = $this->getJson('/api/users/' . $target->getId());
+
+        self::assertResponseIsSuccessful();
+        self::assertTrue($payload['user']['dropboxConnected']);
     }
 
     public function testAdminComicListIsPagedAndFilteredByOwner(): void

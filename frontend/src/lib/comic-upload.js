@@ -1,14 +1,32 @@
 export { formatFileSize } from "@/lib/format";
 
 export const CHUNK_SIZE_BYTES = 1024 * 1024;
+export const DEFAULT_CONCURRENT_CHUNKS = 4;
+export const DEFAULT_COMIC_FORMATS = ["cbz"];
 // Every format the application knows about. What a given installation actually
 // accepts is narrower and comes from the server, since an optional format needs
 // a runtime the admin has to have installed and enabled; this list is only the
 // fallback for stripping an extension off a title.
-export const COMIC_EXTENSIONS = ["cbz", "cbr", "cb7", "cbt", "pdf"];
+const COMIC_EXTENSIONS = ["cbz", "cbr", "cb7", "cbt", "pdf"];
 export const comicFileAccept = (extensions) => extensions.map((extension) => `.${extension}`).join(",");
 
 export const DEFAULT_PARALLEL_FILES = 2;
+
+export function configuredConcurrentChunks(config) {
+  return config.upload?.maxConcurrentUploads || DEFAULT_CONCURRENT_CHUNKS;
+}
+
+/** Respect older servers and keep each in-memory slice bounded to 2 MiB. */
+export function configuredChunkSize(config) {
+  const limit = config.upload?.maxChunkBytes;
+  return Number.isSafeInteger(limit) && limit > 0
+    ? Math.min(limit, 2 * CHUNK_SIZE_BYTES)
+    : CHUNK_SIZE_BYTES;
+}
+
+export function configuredComicFormats(config) {
+  return config.upload?.comicFormats || DEFAULT_COMIC_FORMATS;
+}
 
 /**
  * How many comics a bulk upload sends at once, from `MAX_PARALLEL_FILE_UPLOADS`.

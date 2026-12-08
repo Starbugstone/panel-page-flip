@@ -1,22 +1,29 @@
 import { lazy, Suspense } from "react";
-import { Toaster } from "@/components/ui/toaster.jsx";
+import { PageLoading } from "@/components/layout/PageLayout";
+import { RouteErrorBoundary } from "@/components/layout/RouteErrorBoundary";
+import { RouteAccessibility } from "@/components/layout/RouteAccessibility";
 import { Toaster as Sonner } from "@/components/ui/sonner.jsx";
+import { useToast } from "@/hooks/use-toast";
 import { TooltipProvider } from "@/components/ui/tooltip.jsx";
 import SessionMonitor from "@/components/SessionMonitor.jsx";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { BrowserRouter, Routes, Route, Navigate } from "react-router-dom";
+import { BrowserRouter, Routes, Route, Navigate, useLocation, useSearchParams } from "react-router-dom";
 import { ThemeProvider } from "@/components/ThemeProvider.jsx";
 import { AdminNoticeBanner } from "@/components/AdminNoticeBanner.jsx";
 import { Header } from "@/components/Header.jsx";
 import { CookieNotice } from "@/components/CookieNotice.jsx";
 import { AdSenseProvider } from "@/components/ads/AdSenseProvider.jsx";
 import { PublicConfigProvider } from "@/components/config/PublicConfigProvider.jsx";
+import { GooglePolicyBoundary } from "@/components/consent/GooglePolicyBoundary.jsx";
+import { ConsentProvider } from "@/components/consent/ConsentProvider.jsx";
+import { ConsentBanner } from "@/components/consent/ConsentBanner.jsx";
 import { GoogleAnalyticsProvider } from "@/components/analytics/GoogleAnalyticsProvider.jsx";
 import { Footer } from "@/components/Footer.jsx";
 import { AuthProvider, useAuth } from "./hooks/use-auth.jsx";
 import { TagProvider } from "./hooks/use-tags.jsx";
 import { ComicLibraryProvider } from "./hooks/use-comic-library.jsx";
 import { SharingProvider } from "./hooks/use-sharing.jsx";
+import { resolveLocalRedirect } from "./lib/local-redirect";
 
 const Landing = lazy(() => import("./pages/Landing.jsx"));
 const Login = lazy(() => import("./pages/Login.jsx"));
@@ -42,7 +49,22 @@ const CookieNoticePage = lazy(() => import("./pages/LegalPages.jsx").then((modul
 const ReportContent = lazy(() => import("./pages/ReportContent.jsx"));
 
 const queryClient = new QueryClient();
-const PageLoading = () => <div className="flex h-screen items-center justify-center">Loading...</div>;
+
+const SignedOutRedirect = () => {
+  const location = useLocation();
+  const destination = `${location.pathname}${location.search}${location.hash}`;
+
+  return <Navigate to={`/login?redirect=${encodeURIComponent(destination)}`} replace />;
+};
+
+const LoginRoute = () => {
+  const { isAuthenticated } = useAuth();
+  const [searchParams] = useSearchParams();
+
+  if (!isAuthenticated) return <Login />;
+
+  return <Navigate to={resolveLocalRedirect(searchParams.get("redirect"))} replace />;
+};
 
 // Protected route component
 const ProtectedRoute = ({ children }) => {
@@ -53,7 +75,7 @@ const ProtectedRoute = ({ children }) => {
   }
 
   if (!isAuthenticated) {
-    return <Navigate to="/login" />;
+    return <SignedOutRedirect />;
   }
 
   return children;
@@ -68,7 +90,7 @@ const AdminRoute = ({ children }) => {
   }
 
   if (!isAuthenticated) {
-    return <Navigate to="/login" />;
+    return <SignedOutRedirect />;
   }
 
   if (!isAdmin) {
@@ -79,24 +101,41 @@ const AdminRoute = ({ children }) => {
 };
 
 const AppRoutes = () => {
-  const { isAuthenticated, logout, isAdmin } = useAuth();
+  const { isAuthenticated, logout, isAdmin, user } = useAuth();
+  const { toast } = useToast();
+  const location = useLocation();
+
+  const handleLogout = async () => {
+    try {
+      await logout();
+    } catch {
+      toast({
+        title: "Could not sign you out",
+        description: "You are still signed in. Check your connection and try again.",
+        variant: "destructive",
+      });
+    }
+  };
 
   return (
-    <div className="min-h-screen flex flex-col">
+    <div className="flex min-h-dvh min-w-0 flex-col">
+      <a href="#main-content" className="skip-link">Skip to content</a>
+      <RouteAccessibility />
       <Header
         isLoggedIn={isAuthenticated}
-        onLogout={logout}
+        onLogout={handleLogout}
         isAdmin={isAdmin}
       />
       {/* Above the routed page rather than on one of them: a notice about a
           comic has to be readable from wherever the reader is, and the comic
           it is about may already be gone. */}
-      <AdminNoticeBanner isLoggedIn={isAuthenticated} />
-      <main className="flex-1">
+      <AdminNoticeBanner accountId={user?.id ?? null} />
+      <main id="main-content" tabIndex={-1} className="min-w-0 flex-1 focus:outline-none">
+        <RouteErrorBoundary key={location.pathname}>
         <Suspense fallback={<PageLoading />}>
           <Routes>
-          <Route path="/" element={isAuthenticated ? <Navigate to="/dashboard" /> : <Landing />} />
-          <Route path="/login" element={isAuthenticated ? <Navigate to="/dashboard" /> : <Login />} />
+          <Route path="/" element={isAuthenticated ? <Navigate to={{ pathname: "/dashboard", search: location.search, hash: location.hash }} /> : <Landing />} />
+          <Route path="/login" element={<LoginRoute />} />
           <Route path="/complete-social-signup" element={isAuthenticated ? <Navigate to="/dashboard" /> : <CompleteSocialSignup />} />
           <Route path="/forgot-password" element={isAuthenticated ? <Navigate to="/dashboard" /> : <ForgotPassword />} />
           <Route path="/reset-password/:token" element={isAuthenticated ? <Navigate to="/dashboard" /> : <ResetPassword />} />
@@ -124,8 +163,10 @@ const AppRoutes = () => {
           <Route path="*" element={<NotFound />} />
           </Routes>
         </Suspense>
+        </RouteErrorBoundary>
       </main>
       <Footer />
+      <ConsentBanner />
       <CookieNotice />
     </div>
   );
@@ -144,21 +185,35 @@ const App = () => {
                   badge and the dashboard alert cannot disagree about it. */}
               <SharingProvider>
                 <TooltipProvider>
-                  <Toaster />
                   <Sonner />
                   <SessionMonitor />
                   <BrowserRouter>
-                    {/* Inside the router because the current route is what
-                        decides where advertising may run at all; outside the
-                        routed pages because Google's site code is loaded once
-                        for the whole application, never per page. */}
-                    <PublicConfigProvider>
-                      <AdSenseProvider>
-                        <GoogleAnalyticsProvider>
-                          <AppRoutes />
-                        </GoogleAnalyticsProvider>
-                      </AdSenseProvider>
-                    </PublicConfigProvider>
+                    <GooglePolicyBoundary>
+                      {/* Inside the router because the current route is what
+                          decides where advertising may run at all, and which
+                          routes must stay free of Google entirely; outside the
+                          routed pages because Google's site code is loaded once
+                          for the whole application, never per page.
+
+                          Consent wraps both integrations because it is the thing
+                          they share — advertising does not own the consent
+                          question, and Analytics must not have to ask an
+                          advertising context whether it may run.
+
+                          AdSense sits inside it and Analytics inside that, so
+                          that on an ad-safe route the advertising site code has
+                          already installed Google's CMP by the time the consent
+                          layer decides whether to fetch a standalone copy. */}
+                      <PublicConfigProvider>
+                        <ConsentProvider>
+                          <AdSenseProvider>
+                            <GoogleAnalyticsProvider>
+                              <AppRoutes />
+                            </GoogleAnalyticsProvider>
+                          </AdSenseProvider>
+                        </ConsentProvider>
+                      </PublicConfigProvider>
+                    </GooglePolicyBoundary>
                   </BrowserRouter>
                 </TooltipProvider>
               </SharingProvider>

@@ -8,6 +8,10 @@ import { useMetadataSuggestions } from "@/hooks/use-metadata-suggestions";
 import { listClassification, partitionTagSuggestions } from "@/lib/metadata-suggestions";
 import { ChevronRight } from "lucide-react";
 
+function hasMetadataSuggestions(panel, unusedTags) {
+  return panel.suggestions.length > 0 || unusedTags.length > 0 || panel.candidates !== null;
+}
+
 /**
  * Proposals about a comic, and a way to take them one at a time.
  *
@@ -21,18 +25,18 @@ import { ChevronRight } from "lucide-react";
 export function MetadataSuggestions({ comicId, onAccept, onAddTag, currentTags = [], staged = {}, metadataOrigin = null }) {
   const panel = useMetadataSuggestions({ comicId, onAccept, staged });
 
-  const renderField = (suggestion, key) => (
+  const renderField = (suggestion, key, candidate = null) => (
     <MetadataFieldSuggestion
       key={key}
       suggestion={suggestion}
-      accepted={panel.isAccepted(suggestion)}
-      onAccept={() => panel.accept(suggestion)}
+      accepted={panel.isAccepted(suggestion, candidate)}
+      onAccept={() => panel.accept(suggestion, candidate)}
     />
   );
 
   const { unused, libraryTags, genreTags } = partitionTagSuggestions(panel.tagSuggestions, currentTags);
   const structuredClassification = listClassification(panel.classification);
-  const hasAnything = panel.suggestions.length > 0 || unused.length > 0 || panel.candidates !== null;
+  const hasAnything = hasMetadataSuggestions(panel, unused);
 
   if (!comicId) return null;
 
@@ -70,8 +74,9 @@ export function MetadataSuggestions({ comicId, onAccept, onAddTag, currentTags =
           candidate={panel.openRecord.candidate}
           fields={panel.openRecord.suggestions ?? []}
           fieldKey={`record-${panel.openRecord.key}`}
-          renderField={renderField}
+          renderField={(field, key) => renderField(field, key, panel.openRecord.candidate)}
           onAcceptAll={() => panel.acceptRecord(panel.openRecord.candidate, panel.openRecord.suggestions ?? [])}
+          recordChosen={panel.isRecordChosen(panel.openRecord.candidate, panel.openRecord.suggestions ?? [])}
         />
       )}
 
@@ -81,8 +86,9 @@ export function MetadataSuggestions({ comicId, onAccept, onAddTag, currentTags =
           candidate={candidate}
           fields={fields}
           fieldKey={`${candidate.provider}-${candidate.externalId}`}
-          renderField={renderField}
+          renderField={(field, key) => renderField(field, key, candidate)}
           onAcceptAll={() => panel.acceptRecord(candidate, fields)}
+          recordChosen={panel.isRecordChosen(candidate, fields)}
           showCover
           actions={(
             <Button

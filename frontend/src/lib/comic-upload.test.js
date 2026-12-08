@@ -1,5 +1,15 @@
 import { describe, expect, it } from "vitest";
-import { DEFAULT_PARALLEL_FILES, formatFileSize, generateTitleFromFilename, isComicFile, resolveParallelFiles } from "./comic-upload";
+import {
+  DEFAULT_COMIC_FORMATS,
+  DEFAULT_CONCURRENT_CHUNKS,
+  DEFAULT_PARALLEL_FILES,
+  configuredComicFormats,
+  configuredChunkSize,
+  configuredConcurrentChunks,
+  generateTitleFromFilename,
+  isComicFile,
+  resolveParallelFiles,
+} from "./comic-upload";
 
 describe("comic upload helpers", () => {
   it.each([
@@ -27,13 +37,6 @@ describe("comic upload helpers", () => {
     expect(isComicFile(null)).toBe(false);
   });
 
-  it.each([
-    [100, "100 B"],
-    [1536, "1.5 KB"],
-    [1572864, "1.5 MB"],
-  ])("formats %d bytes", (bytes, expected) => {
-    expect(formatFileSize(bytes)).toBe(expected);
-  });
 });
 
 describe("resolving how many comics upload at once", () => {
@@ -58,4 +61,23 @@ describe("resolving how many comics upload at once", () => {
       expect(resolveParallelFiles(configured)).toBe(DEFAULT_PARALLEL_FILES);
     }
   );
+});
+
+describe("shared upload configuration", () => {
+  it("uses server upload limits and formats", () => {
+    const config = { upload: { maxConcurrentUploads: 7, maxChunkBytes: 2097152, comicFormats: ["cbz", "pdf"] } };
+
+    expect(configuredConcurrentChunks(config)).toBe(7);
+    expect(configuredComicFormats(config)).toEqual(["cbz", "pdf"]);
+    expect(configuredChunkSize(config)).toBe(2097152);
+  });
+
+  it("uses the client fallbacks when the server omits values", () => {
+    expect(configuredConcurrentChunks({ upload: {} })).toBe(DEFAULT_CONCURRENT_CHUNKS);
+    expect(configuredComicFormats({ upload: {} })).toBe(DEFAULT_COMIC_FORMATS);
+    expect(configuredChunkSize({})).toBe(1048576);
+    expect(configuredChunkSize({ upload: { maxChunkBytes: -1 } })).toBe(1048576);
+    expect(configuredChunkSize({ upload: { maxChunkBytes: 524288 } })).toBe(524288);
+    expect(configuredChunkSize({ upload: { maxChunkBytes: 8388608 } })).toBe(2097152);
+  });
 });

@@ -10,6 +10,8 @@ use Doctrine\ORM\Mapping as ORM;
 #[ORM\Table(name: 'admin_audit_log')]
 #[ORM\Index(name: 'IDX_5BCE80B6642B8210', columns: ['admin_user_id'])]
 #[ORM\Index(name: 'IDX_ADMIN_AUDIT_CREATED_AT', columns: ['created_at'])]
+#[ORM\Index(name: 'IDX_admin_audit_action', columns: ['action'])]
+#[ORM\Index(name: 'IDX_admin_audit_target_type', columns: ['target_type'])]
 class AdminAuditLog
 {
     #[ORM\Id]
@@ -30,6 +32,7 @@ class AdminAuditLog
     #[ORM\Column(nullable: true)]
     private ?int $targetId = null;
 
+    /** @var array<array-key, mixed>|null */
     #[ORM\Column(type: Types::JSON, nullable: true)]
     private ?array $payload = null;
 
@@ -90,11 +93,13 @@ class AdminAuditLog
         return $this;
     }
 
+    /** @return array<array-key, mixed>|null */
     public function getPayload(): ?array
     {
         return $this->payload;
     }
 
+    /** @param array<array-key, mixed>|null $payload */
     public function setPayload(?array $payload): static
     {
         $this->payload = $payload;

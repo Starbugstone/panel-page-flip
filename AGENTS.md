@@ -1,105 +1,138 @@
-# Panel Page Flip — working rules
+# Panel Page Flip — agent guide
 
-## Tests are not optional
+## Working approach
 
-**Every code change ships with tests in the same PR.** This is a hard rule, not
-a preference.
+Complete the requested task, verify the result, and keep changes focused.
+Make reasonable implementation decisions without asking for routine approval.
+Ask when missing information materially affects scope, correctness, or an
+irreversible action.
 
-- New behaviour gets tests that fail without it. Write the test, watch it fail,
-  then make it pass — a test that never failed has proved nothing.
-- Bug fixes get a regression test reproducing the bug. Verify it fails against
-  the unfixed code before committing.
-- Changed behaviour gets its existing tests updated to describe the new
-  behaviour, not deleted.
-- Untestable code is a design problem. Extract the logic into something that can
-  be tested directly rather than leaving it uncovered.
+Use git worktrees for isolated analysis, review, and implementation. Match
+file edits, commits, pushes, and PRs to the requested outcome and any explicit
+limits from the user. Worktree setup is part of the workflow for these tasks.
 
-The only work that ships without tests is documentation and comments.
+Read applicable AGENTS.md instructions before editing. Refresh them when
+changing branches or worktrees, when instructions change, or when they are
+no longer available in context. Continue existing work on follow-up requests.
 
-For a normal code change, run the tests that cover what you touched. Run the
-full list below only before a requested push — all of it, not a subset — unless
-the change could break a gate you are not already exercising.
+## Project context
 
-```bash
-docker compose exec -T php composer validate --strict
-docker compose exec -T php composer audit --locked --no-dev
-docker compose exec -T php php bin/console lint:container --env=test
-docker compose exec -T php php bin/console lint:twig templates   # all Twig; currently mail
-docker compose exec -T php php bin/console doctrine:schema:validate --env=test
-docker compose exec -T php composer analyse         # PHPStan
-docker compose exec -T php composer cs:check        # PHP-CS-Fixer
-docker compose exec -T php php bin/phpunit          # backend
-npm run audit:production --prefix frontend
-npm run lint --prefix frontend                      # --max-warnings=0
-npm test --prefix frontend                          # host; see below
-npm run check:routes --prefix frontend              # committed artefacts
-npm run check:csp --prefix frontend                 # host only; CSP across nginx targets
-npm run check:tools --prefix frontend               # host only; conversion-tool zips
-APP_URL=https://comics.starbugstone.com npm run build --prefix frontend
-APP_URL=https://comics.starbugstone.com npm run check:seo --prefix frontend
-```
+- Backend: `backend/` — PHP 8.2, Symfony 6.4, Doctrine, MySQL.
+- Frontend: `frontend/` — React 19, Vite, Tailwind, Radix; Node >= 22.12.
+- Use npm and the committed `frontend/package-lock.json`.
+- `DEV_README.md` indexes feature documentation and development workflows.
+- `docs/development-tooling.md` explains checks and generated artefacts.
+- `docs/local-docker-environment.md` covers checkout setup and troubleshooting.
+- `.github/workflows/build-frontend.yml` defines the application CI gates.
 
-CI gates on all of these. `lint` fails on a single warning, and the `check:`
-scripts guard generated files that are committed rather than rebuilt on the way
-to production — see `docs/development-tooling.md`. `check:seo` reads `APP_URL`
-and inspects a build, so the two must use the same value; CI uses
+Read documentation relevant to the task rather than loading every guide.
+
+## Implementation
+
+Follow existing architecture and nearby conventions. Prefer clear names,
+small cohesive functions, and existing abstractions. Explain non-obvious
+constraints in comments; avoid narrating the code.
+
+Update affected feature documentation when behaviour or operational steps
+change. Add new documentation pages to `DEV_README.md`.
+
+New migrations use `VersionYYYYMMDDHHMMSS` and guard for MySQL with `abortIf`.
+Do not modify unrelated historical migrations.
+
+## Security
+
+Comic uploads and everything extracted from them are untrusted.
+
+- Enforce size, entry-count, nesting, and expansion limits before allocating.
+- Validate extracted values against an allowlist or enum before using them
+  in filesystem paths or subprocess arguments.
+- Disable XML external entities and DTDs.
+- Handle malformed sources gracefully without exposing stack traces.
+- Preserve existing authentication, authorization, and ownership checks.
+
+Never commit secrets, local environment files, credentials, or deploy keys.
+
+## Development environment
+
+Each checkout must own its Docker Compose stack.
+
+Run `scripts/dev-env.sh` before the first Compose command in a new checkout
+or worktree. Confirm containers mount the current checkout before trusting
+test results, especially when results disagree with the source.
+
+Run frontend tests, `check:csp`, and `check:tools` on the host; the
+`frontend_dev` container lacks required repository mounts.
+
+Use `scripts/fix-ownership.sh` for legacy ownership problems.
+Run `scripts/dev-down.sh` in the disposable worktree before removing it;
+this deletes that stack's volumes as well as its containers.
+
+## Verification
+
+New or changed behaviour needs meaningful automated coverage.
+Bug fixes need regression coverage; demonstrate that the test detects the
+original bug when feasible, and explain any limitation.
+
+Existing tests may be sufficient for behaviour-preserving changes.
+Do not add tests that merely restate the implementation. For visual changes,
+inspect the rendered result as well as running applicable automated checks.
+Documentation-only changes need content and link checks, not application tests.
+
+Run relevant tests and lint, analysis, or build checks locally. Expand
+verification when shared code, dependencies, configuration, security, or
+deployment changes could affect other areas.
+
+Use the tooling guide and CI workflow for exact commands and prerequisites.
+Run the matching `check:*` command when changing generated artefacts.
+Build and run `check:seo` with the same `APP_URL`; CI uses
 `https://comics.starbugstone.com`.
 
-`check:tools`, `check:csp`, and `frontend/src/lib/conversion-tools.test.js` only
-work from the host. `frontend_dev` mounts `./frontend` and only
-`scripts/generate-nginx-routes.mjs` out of `scripts/`, because that directory
-can hold deploy credentials. `check:tools` needs `scripts/comic-conversion/`
-and `check:csp` needs `scripts/generate-csp.mjs`, so inside the container they
-report a missing source file. That failure is the mount, not the repository.
+All required CI checks must pass before merge. Do not weaken tests,
+thresholds, or checks to make a task pass. Avoid repeating successful checks
+unless subsequent changes or new evidence justify it.
 
-On a requested push, report failures honestly, with the output. A gate you did
-not run is a gate that failed.
+Report checks as passed, failed, or not run, with reasons and relevant
+failure output. Incomplete verification must remain explicit.
 
-## Code should read without commentary
+## Git and delivery
 
-Prefer code that explains itself: precise names, small functions, early returns,
-types that make illegal states unrepresentable.
+Before starting any task or resuming follow-up work, verify the current branch,
+its upstream, and the working tree. Always fetch `origin`, inspect the matching
+remote branch, and run `git pull --ff-only` on the existing tracking checkout
+before using it as a baseline. Do not assume a local branch or an earlier fetch
+is current. Preserve local changes and investigate divergence or an unexpected
+upstream before pulling; never use a merge, rebase, or reset to hide it.
 
-Comment **why**, never **what**. A comment restating the line above it is noise;
-a comment recording a constraint, a hazard, or the reason an obvious approach was
-rejected is worth its space. If a block needs a comment to be understood at all,
-try naming it as a function first.
+For a new task, create an isolated worktree with a task-specific branch from
+the freshly fetched `origin/develop`; implementation PRs target `develop`.
+For a PR review, verify the fetched head against GitHub's current PR head and
+record the commit being reviewed. Continue the same worktree and branch for
+follow-up work on that task, checking its own remote branch before proceeding.
 
-Match the surrounding file's density and idiom rather than importing a different
-house style.
+Urgent production hotfixes start from `origin/main` and target `main`;
+bring the fix into `develop` through a separate PR. Releases promote
+`develop` to `main` through one deliberate release merge.
 
-## Untrusted input
+Treat local `main` and `develop` as protected tracking branches.
+Do not commit or rewrite history on them. If either has unexpected local
+commits, investigate and preserve the work before repairing its tracking
+state. Do not merge the branches merely to align their histories.
 
-Comic sources arrive through an upload form. Anything read out of one — archive
-entries, PDF objects, XML, filenames — is attacker-controlled.
+Preserve unrelated changes. Use separate worktrees for concurrent tasks
+and avoid changing another task's checkout or branch.
 
-- Bound it before allocating: sizes, entry counts, nesting depth, expansion
-  ratios.
-- Never let a value out of a file reach a filesystem path or a subprocess
-  argument without passing through a whitelist or an enum.
-- XML parsing must disable external entities and DTDs.
-- Failing to read a source is normal. Degrade to a working page, never to a
-  stack trace.
+Before committing, verify the branch and review the staged diff.
+Stage task-owned paths explicitly. Exclude caches, logs, coverage, and build
+output unless documented as committed artefacts.
 
-## Conventions
+When implementation is complete, commit, push the task branch, and create
+or update its PR unless the user requested otherwise. Fetch before pushing
+and inspect upstream changes before reconciling them; do not force-push.
 
-- Backend: PHP 8.2 / Symfony 6.4 / Doctrine. New migrations are
-  `VersionYYYYMMDDHHMMSS`, MySQL-only, and guard with `abortIf` on the platform.
-  Older migrations may omit the guard; do not backfill them unless you are
-  already changing that file.
-- Frontend: React 19 / Vite / Tailwind / Radix. Node >= 22.12.
-- Per-feature documentation lives in `docs/`; `DEV_README.md` indexes every page.
-  A behaviour change updates its page in the same PR.
-- Branch from `main`; never commit to it directly. `develop` is the integration
-  branch — work wanting manual testing on a real deployment lands there first
-  and reaches `main` as one merge.
-  Always keep the documentation up to date with the latest modifications
+If verification is blocked, preserve the work in a draft PR and explain
+the blocker. Do not present it as ready to merge.
 
-## Always commit
+Merging, releasing, and deploying require authorization for those actions.
 
-GitHub is the source of truth: several agents may be working at once, and
-uncommitted work is invisible to them. When a task is finished, commit and push
-the files that task changed. Do not wait for a separate "please commit" — this
-section is that request.
-
-Never commit secrets (`.env`, credentials, deploy keys). That exception is absolute.
+Finish with a concise account of the result, verification, remaining
+limitations, and the commit or PR.

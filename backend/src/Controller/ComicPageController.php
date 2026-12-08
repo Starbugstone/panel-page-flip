@@ -10,6 +10,7 @@ use App\Security\ComicAccess;
 use App\Security\ComicNotAccessibleException;
 use App\Security\Voter\ComicVoter;
 use App\Service\ComicService;
+use App\Service\ComicCoverService;
 use App\Service\PageDerivativeService;
 use Psr\Log\LoggerInterface;
 use Symfony\Bundle\FrameworkBundle\Controller\AbstractController;
@@ -18,6 +19,7 @@ use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpFoundation\Response;
 use Symfony\Component\HttpFoundation\ResponseHeaderBag;
 use Symfony\Component\HttpKernel\EventListener\AbstractSessionListener;
+use Symfony\Component\DependencyInjection\Attribute\Autowire;
 use Symfony\Component\Routing\Attribute\Route;
 
 /**
@@ -61,7 +63,9 @@ class ComicPageController extends AbstractController
     public function __construct(
         private readonly string $comicsDirectory,
         private readonly LoggerInterface $logger,
-        private readonly ComicAccess $comicAccess
+        private readonly ComicAccess $comicAccess,
+        #[Autowire('%kernel.project_dir%')]
+        private readonly string $projectDir
     ) {
     }
 
@@ -137,6 +141,9 @@ class ComicPageController extends AbstractController
 
         // Always look for the comic in the user's directory first
         $owner = $comic->getOwner();
+        if ($owner === null) {
+            throw new ComicNotAccessibleException();
+        }
         $relativePath = basename((string) $comic->getFilePath());
         $userDirectory = $this->comicsDirectory . '/' . $owner->getId();
         $filePath = $userDirectory . '/' . $relativePath;
@@ -179,6 +186,11 @@ class ComicPageController extends AbstractController
         $response = new Response();
         $response->setPrivate();
         $response->setMaxAge(self::PAGE_CACHE_SECONDS);
+        // Keyed to the session, as covers are: see cacheableImageResponse. Set
+        // before the revalidation below so a 304 says the same thing. A browser
+        // updates its stored headers from one, and a stored entry without Vary
+        // would be served to the next account for the rest of the day.
+        $response->setVary('Cookie');
         $response->headers->set(AbstractSessionListener::NO_AUTO_CACHE_CONTROL_HEADER, 'true');
 
         $modifiedAt = @filemtime($filePath);
@@ -254,6 +266,9 @@ class ComicPageController extends AbstractController
 
         $response = new BinaryFileResponse($archivePath);
         $response->setPrivate();
+        // No max-age, but the Last-Modified BinaryFileResponse adds is enough for a
+        // browser to apply heuristic freshness, and this one is owner-only.
+        $response->setVary('Cookie');
         // The stored filename carries a uniqid, so the download is named after
         // the comic instead. setContentDisposition escapes it and supplies an
         // ASCII fallback for titles that are not.
@@ -326,7 +341,8 @@ class ComicPageController extends AbstractController
         int $userId,
         int $comicId,
         string $filename,
-        Request $request
+        Request $request,
+        ComicCoverService $covers
     ): Response {
         $this->requireUser();
 
@@ -353,7 +369,7 @@ class ComicPageController extends AbstractController
 
         if (!file_exists($absolutePath) || !is_readable($absolutePath)) {
             $this->logger->warning('Cover file not found or unreadable.', ['comic_id' => $comicId, 'user_id' => $userId]);
-            $placeholderPath = $this->getParameter('kernel.project_dir') . '/public/comic.png';
+            $placeholderPath = $this->projectDir.'/public/comic.png';
             if (is_readable($placeholderPath)) {
                 return $this->cacheableImageResponse(
                     $placeholderPath,
@@ -369,6 +385,14 @@ class ComicPageController extends AbstractController
         // BinaryFileResponse handles Content-Type, Content-Length and range
         // requests; the helper adds the caching policy on top so returning to
         // the library re-displays covers from the browser cache.
-        return $this->cacheableImageResponse($absolutePath, $request, self::COVER_CACHE_SECONDS, true);
+        $rendition = $covers->getOrCreate($comicId, $absolutePath);
+        $optimized = $rendition !== $absolutePath;
+
+        return $this->cacheableImageResponse(
+            $rendition,
+            $request,
+            $optimized ? self::COVER_CACHE_SECONDS : self::COVER_PLACEHOLDER_CACHE_SECONDS,
+            $optimized
+        );
     }
 }

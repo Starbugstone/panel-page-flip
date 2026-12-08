@@ -19,11 +19,19 @@ final class PdfParser
 {
     /** Guards against a hostile file nesting containers until we run out of stack. */
     private const MAX_DEPTH = 32;
+    /** Bounds PHP arrays built from one object before their zvals exhaust memory. */
+    private const MAX_VALUES = 200_000;
+    private const MAX_STRING_BYTES = 2_097_152;
+    private const MAX_NAME_BYTES = 1_024;
 
     private int $position = 0;
+    private int $valuesParsed = 0;
 
-    public function __construct(private readonly string $buffer)
+    private readonly PdfWorkBudget $budget;
+
+    public function __construct(private readonly string $buffer, ?PdfWorkBudget $budget = null)
     {
+        $this->budget = $budget ?? new PdfWorkBudget();
     }
 
     public function seek(int $offset): void
@@ -52,6 +60,8 @@ final class PdfParser
     public function parseValue(int $depth = 0): mixed
     {
         if ($depth > self::MAX_DEPTH) throw new PdfException('PDF structure is nested too deeply.');
+        if (++$this->valuesParsed > self::MAX_VALUES) throw new PdfException('PDF object contains too many values.');
+        $this->budget->check();
 
         $this->skipWhitespace();
         if ($this->position >= strlen($this->buffer)) throw new PdfException('Unexpected end of PDF data.');
@@ -112,12 +122,19 @@ final class PdfParser
         $raw = null;
         if (is_int($length) && $length >= 0 && $start + $length <= strlen($this->buffer)) {
             $after = substr($this->buffer, $start + $length, 20);
-            if (preg_match('/^\s*endstream/', $after) === 1) $raw = substr($this->buffer, $start, $length);
+            if (preg_match('/^\s*endstream/', $after) === 1) {
+                // Each stream is copied out of the file, and a file can reach
+                // the same bytes under any number of object numbers.
+                $this->budget->check($length);
+                $raw = substr($this->buffer, $start, $length);
+            }
         }
 
         if ($raw === null) {
             $end = strpos($this->buffer, 'endstream', $start);
             if ($end === false) throw new PdfException('Unterminated PDF stream.');
+            // Twice: the trim below builds a second copy while this one is live.
+            $this->budget->check(2 * ($end - $start));
             $raw = substr($this->buffer, $start, $end - $start);
             // Trim the single EOL the writer added before the keyword.
             $raw = preg_replace('/(\r\n|\r|\n)$/', '', $raw) ?? $raw;
@@ -159,11 +176,13 @@ final class PdfParser
 
             // #-escapes, e.g. /A#20B for "A B".
             if ($char === '#' && preg_match('/^[0-9A-Fa-f]{2}/', substr($this->buffer, $this->position + 1, 2), $hex) === 1) {
+                if (strlen($name) >= self::MAX_NAME_BYTES) throw new PdfException('PDF name is too large.');
                 $name .= chr((int) hexdec($hex[0]));
                 $this->position += 3;
                 continue;
             }
 
+            if (strlen($name) >= self::MAX_NAME_BYTES) throw new PdfException('PDF name is too large.');
             $name .= $char;
             ++$this->position;
         }
@@ -181,7 +200,11 @@ final class PdfParser
             $char = $this->buffer[$this->position++];
 
             if ($char === '\\') {
-                $next = $this->buffer[$this->position++] ?? '';
+                $next = $this->position < strlen($this->buffer)
+                    ? $this->buffer[$this->position]
+                    : '';
+                ++$this->position;
+                if (strlen($value) >= self::MAX_STRING_BYTES) throw new PdfException('PDF string is too large.');
                 $value .= match ($next) {
                     'n' => "\n", 'r' => "\r", 't' => "\t", 'b' => "\x08", 'f' => "\x0C",
                     default => $next,
@@ -192,6 +215,7 @@ final class PdfParser
             if ($char === '(') ++$nesting;
             if ($char === ')' && --$nesting === 0) return $value;
 
+            if (strlen($value) >= self::MAX_STRING_BYTES) throw new PdfException('PDF string is too large.');
             $value .= $char;
         }
 
@@ -203,6 +227,7 @@ final class PdfParser
         ++$this->position;
         $end = strpos($this->buffer, '>', $this->position);
         if ($end === false) throw new PdfException('Unterminated PDF hex string.');
+        if ($end - $this->position > self::MAX_STRING_BYTES * 2) throw new PdfException('PDF hex string is too large.');
 
         $hex = preg_replace('/[^0-9A-Fa-f]/', '', substr($this->buffer, $this->position, $end - $this->position)) ?? '';
         $this->position = $end + 1;
@@ -242,12 +267,12 @@ final class PdfParser
     private function skipWhitespace(): void
     {
         while ($this->position < strlen($this->buffer)) {
-            $char = $this->buffer[$this->position];
-
-            if (self::isWhitespace($char)) { ++$this->position; continue; }
+            // Not a byte at a time: a file can be almost entirely whitespace.
+            $this->position += strspn($this->buffer, " \n\r\t\0\x0C", $this->position);
+            if ($this->position >= strlen($this->buffer)) return;
 
             // Comments run to the end of the line.
-            if ($char === '%') {
+            if ($this->buffer[$this->position] === '%') {
                 $newline = strcspn($this->buffer, "\r\n", $this->position);
                 $this->position += $newline;
                 continue;

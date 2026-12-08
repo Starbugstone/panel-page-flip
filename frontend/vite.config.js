@@ -73,6 +73,8 @@ export default defineConfig(({ mode }) => {
       }
     }
   },
+  // Klaro ships its React source without declaring the icon component's CommonJS dependency.
+  optimizeDeps: { include: ["prop-types"] },
   plugins: [
     react(),
     seoAssets(appUrl),
@@ -89,6 +91,7 @@ export default defineConfig(({ mode }) => {
       output: {
         codeSplitting: {
           groups: [
+            { name: "consent", test: /node_modules[\\/]klaro[\\/]/, priority: 4 },
             {
               name: "ui-vendor",
               test: /node_modules[\\/](@radix-ui|lucide-react)[\\/]/,
@@ -127,6 +130,19 @@ export default defineConfig(({ mode }) => {
     //
     // Standing a DOM up for the helper tests would cost seconds per file to
     // give them something none of them touch.
+    coverage: {
+      provider: "v8",
+      include: ["src/**/*.{js,jsx}"],
+      exclude: ["src/**/*.test.{js,jsx}", "src/test/**"],
+      reporter: ["text", "json-summary"],
+      reportsDirectory: ".coverage",
+      thresholds: {
+        statements: 78,
+        branches: 72,
+        functions: 74,
+        lines: 79,
+      },
+    },
     projects: [
       {
         extends: true,

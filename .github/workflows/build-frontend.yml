@@ -7,44 +7,27 @@ on:
   # the one at the bottom — leaving the rest reviewed by nothing until they are
   # retargeted.
   #
-  # `develop` is an integration branch: work that wants manual testing on a real
-  # deployment lands there first and reaches main as one merge. It has to be a
-  # base here, or every PR into it is reviewed by nothing — and it has to be a
-  # push branch too, because what gets manually tested is the accumulated
-  # branch, not any single PR that went into it.
   pull_request:
     branches: [main, develop, 'feature/**', 'docs/**', 'fix/**', 'ci/**']
-  push:
-    branches: [main, develop]
-  workflow_dispatch:
+  workflow_call:
     inputs:
-      deploy_target:
-        description: Deploy only when the selected workflow branch matches this target
+      app_url:
+        type: string
         required: true
-        default: validation-only
-        type: choice
-        options:
-          - validation-only
-          - staging
-          - production
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  # Pull-request feedback may discard a superseded run. A push can enter the
-  # backup/migration transaction, so it must finish; GitHub keeps only the
-  # newest pending run in this per-branch group and cannot roll a newer deploy
-  # back by completing an older queued workflow afterward.
-  group: application-${{ github.workflow }}-${{ github.ref }}
+  group: frontend-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   validate-frontend:
     runs-on: ubuntu-latest
-
     env:
-      BUILD_APP_URL: ${{ (github.ref == 'refs/heads/develop' || github.base_ref == 'develop') && 'https://dev.comics.starbugstone.com' || 'https://comics.starbugstone.com' }}
+      APP_URL: ${{ inputs.app_url || 'https://comics.starbugstone.com' }}
 
     defaults:
       run:
@@ -64,22 +47,33 @@ jobs:
       - name: Install dependencies
         run: npm ci --ignore-scripts --no-audit --no-fund
 
+      - name: Install script validation dependencies
+        working-directory: .
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes p7zip-full shellcheck lftp
+
       - name: Audit production dependencies
         run: npm run audit:production
 
       - name: Lint
         run: npm run lint
 
-      - name: Test
-        run: npm run test
+      - name: Test with coverage thresholds
+        run: npm run test:coverage
+
+      - name: Reject unreachable files and unused dependencies
+        run: npm run check:dead-code
+
+      - name: Reject duplicated production blocks
+        run: npm run check:duplication
 
       - name: Validate shared frontend route manifest
         run: npm run check:routes
 
-      # The policy is emitted into three files in two syntaxes. Left to hand
-      # editing, a missed origin blocks advertising only on the target nobody
-      # tested — and blocks it silently.
-      - name: Validate Content-Security-Policy across deployment targets
+      # The policy is generated from the backend manifest. Left to hand editing,
+      # a missed origin blocks advertising silently.
+      - name: Validate Content-Security-Policy
         run: npm run check:csp
 
       # The tool zips and their checksums are committed, so nothing rebuilds
@@ -89,21 +83,29 @@ jobs:
       - name: Check conversion tool downloads
         run: npm run check:tools
 
+      - name: Check shell scripts
+        working-directory: .
+        run: shellcheck scripts/*.sh scripts/server/*.sh scripts/comic-conversion/*.sh scripts/comic-conversion/tests/*.sh scripts/tests/*.sh
+
+      - name: Test Unix conversion tool
+        working-directory: .
+        run: scripts/comic-conversion/tests/test-convert-cbr-to-cbz.sh
+
+      - name: Test deployment scripts
+        working-directory: .
+        run: scripts/tests/test-deploy-scripts.sh
+
       - name: Build production frontend
         run: npm run build
         env:
-          APP_URL: ${{ env.BUILD_APP_URL }}
           VITE_BUILD_ID: ${{ github.run_id }}
           VITE_BUILD_TIME: ${{ github.event.head_commit.timestamp }}
 
       - name: Validate generated sitemap, robots and canonical metadata
         run: npm run check:seo
-        env:
-          APP_URL: ${{ env.BUILD_APP_URL }}
 
-      - name: Record build provenance
-        run: |
-          printf 'commit=%s\napp_url=%s\n' "$GITHUB_SHA" "$BUILD_APP_URL" > dist/deployment-commit.txt
+      - name: Record frontend build provenance
+        run: printf 'commit=%s\napp_url=%s\n' "$GITHUB_SHA" "$APP_URL" > dist/deployment-commit.txt
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v7
@@ -119,12 +121,20 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v7
 
+      # .env is untracked and per checkout: it carries the Compose project name,
+      # the published ports and the UID the containers run as. The runner's user
+      # is uid 1001, not the 1000 the compose defaults assume, so without this
+      # the PHP container writes vendor/ and var/ as a user that does not own
+      # the checkout.
+      - name: Write the environment for this checkout
+        run: scripts/dev-env.sh
+
       - name: Start PHP and database containers
         run: docker compose up -d --build database php
 
       - name: Wait for MySQL
         run: |
-          for attempt in {1..60}; do
+          for _ in {1..60}; do
             if docker compose exec -T database sh -lc 'mysqladmin ping -h 127.0.0.1 -uroot -p"$MYSQL_ROOT_PASSWORD" --silent'; then
               exit 0
             fi
@@ -159,141 +169,20 @@ jobs:
           docker compose exec -T php composer analyse
           docker compose exec -T php composer cs:check
 
-      - name: Run backend tests
-        run: docker compose exec -T php php bin/phpunit
+      - name: Run backend tests with coverage thresholds
+        run: docker compose exec -T php composer test:coverage
 
       - name: Show container logs on failure
         if: failure()
         run: docker compose logs
 
-  deploy:
-    needs: [validate-frontend, validate-backend]
-    if: >-
-      (github.event_name == 'push' &&
-        (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main')) ||
-      (github.event_name == 'workflow_dispatch' &&
-        ((inputs.deploy_target == 'staging' && github.ref == 'refs/heads/develop') ||
-         (inputs.deploy_target == 'production' && github.ref == 'refs/heads/main')))
-    runs-on: ubuntu-latest
-    environment:
-      name: ${{ (github.event_name == 'workflow_dispatch' && inputs.deploy_target) || (github.ref == 'refs/heads/develop' && 'staging') || 'production' }}
-      url: ${{ vars.APP_URL }}
+  validate-windows-conversion-tool:
+    runs-on: windows-latest
 
     steps:
-      - name: Check out the validated commit
+      - name: Check out repository
         uses: actions/checkout@v7
-        with:
-          ref: ${{ github.sha }}
 
-      - name: Download the validated frontend
-        uses: actions/download-artifact@v8
-        with:
-          name: frontend-build
-          path: ${{ runner.temp }}/frontend-build
-
-      - name: Validate branch and environment mapping
-        env:
-          DEPLOY_ENVIRONMENT: ${{ (github.event_name == 'workflow_dispatch' && inputs.deploy_target) || (github.ref == 'refs/heads/develop' && 'staging') || 'production' }}
-          DEPLOY_APP_URL: ${{ vars.APP_URL }}
-          DEPLOY_SHA: ${{ github.sha }}
-          PREBUILT_FRONTEND_DIR: ${{ runner.temp }}/frontend-build
-          O2_REMOTE_PATH: ${{ vars.O2_REMOTE_PATH }}
-          O2_SSH_HOST: ${{ secrets.O2_SSH_HOST }}
-          O2_SSH_USER: ${{ secrets.O2_SSH_USER }}
-          CPANEL_SERVER: ${{ secrets.CPANEL_SERVER }}
-          CPANEL_USERNAME: ${{ secrets.CPANEL_USERNAME }}
-          CPANEL_API_TOKEN: ${{ secrets.CPANEL_API_TOKEN }}
-        run: |
-          set -euo pipefail
-          case "$DEPLOY_ENVIRONMENT:$GITHUB_REF" in
-            staging:refs/heads/develop|production:refs/heads/main) ;;
-            *) printf 'Refusing unsafe deployment mapping: %s -> %s\n' "$GITHUB_REF" "$DEPLOY_ENVIRONMENT" >&2; exit 1 ;;
-          esac
-          remote_sha="$(git ls-remote --exit-code origin "$GITHUB_REF" | awk 'NR == 1 { print $1 }')"
-          [[ "$remote_sha" =~ ^[0-9a-f]{40}$ ]] || { printf 'Deployment branch did not resolve to one commit.\n' >&2; exit 1; }
-          [ "$remote_sha" = "$DEPLOY_SHA" ] || { printf 'This workflow SHA was superseded; the newest queued run will deploy instead.\n' >&2; exit 1; }
-          [[ "$DEPLOY_APP_URL" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?$ ]] || { printf 'The selected GitHub Environment needs one HTTPS APP_URL origin.\n' >&2; exit 1; }
-          [[ "$O2_REMOTE_PATH" =~ ^/[A-Za-z0-9._/-]+$ ]] || { printf 'The selected GitHub Environment needs a safe absolute O2_REMOTE_PATH.\n' >&2; exit 1; }
-          [ -n "$O2_SSH_HOST" ] && [ -n "$O2_SSH_USER" ] || { printf 'O2Switch SSH target secrets are incomplete.\n' >&2; exit 1; }
-          [ -n "$CPANEL_SERVER" ] && [ -n "$CPANEL_USERNAME" ] && [ -n "$CPANEL_API_TOKEN" ] || { printf 'cPanel API token secrets are incomplete.\n' >&2; exit 1; }
-          grep -Fxq "commit=$DEPLOY_SHA" "$PREBUILT_FRONTEND_DIR/deployment-commit.txt" || { printf 'Frontend artifact SHA provenance mismatch.\n' >&2; exit 1; }
-          grep -Fxq "app_url=$DEPLOY_APP_URL" "$PREBUILT_FRONTEND_DIR/deployment-commit.txt" || { printf 'Frontend artifact APP_URL provenance mismatch.\n' >&2; exit 1; }
-
-      - name: Configure dedicated SSH authentication
-        env:
-          O2_SSH_PRIVATE_KEY: ${{ secrets.O2_SSH_PRIVATE_KEY }}
-          O2_SSH_KNOWN_HOSTS: ${{ secrets.O2_SSH_KNOWN_HOSTS }}
-          O2_SSH_HOST: ${{ secrets.O2_SSH_HOST }}
-          O2_SSH_PORT: ${{ vars.O2_SSH_PORT }}
-        run: |
-          set -euo pipefail
-          umask 077
-          [ -n "$O2_SSH_PRIVATE_KEY" ] || { printf 'O2_SSH_PRIVATE_KEY is not configured.\n' >&2; exit 1; }
-          [ -n "$O2_SSH_KNOWN_HOSTS" ] || { printf 'O2_SSH_KNOWN_HOSTS is not configured.\n' >&2; exit 1; }
-          printf '%s\n' "$O2_SSH_PRIVATE_KEY" > "$RUNNER_TEMP/o2-deploy-key"
-          printf '%s\n' "$O2_SSH_KNOWN_HOSTS" > "$RUNNER_TEMP/o2-known-hosts"
-          chmod 600 "$RUNNER_TEMP/o2-deploy-key" "$RUNNER_TEMP/o2-known-hosts"
-          ssh-keygen -y -f "$RUNNER_TEMP/o2-deploy-key" >/dev/null
-          ssh_lookup="$O2_SSH_HOST"
-          [ -z "$O2_SSH_PORT" ] || [ "$O2_SSH_PORT" = "22" ] || ssh_lookup="[$O2_SSH_HOST]:$O2_SSH_PORT"
-          ssh-keygen -F "$ssh_lookup" -f "$RUNNER_TEMP/o2-known-hosts" >/dev/null || { printf 'O2_SSH_KNOWN_HOSTS has no entry for the SSH target.\n' >&2; exit 1; }
-
-      - name: Resolve the runner IPv4 address
-        id: runner-ip
-        run: |
-          set -euo pipefail
-          runner_ip="$(curl --silent --show-error --fail --max-time 15 https://api.ipify.org)"
-          scripts/ci/o2-firewall.sh validate "$runner_ip"
-          printf 'address=%s\n' "$runner_ip" >> "$GITHUB_OUTPUT"
-
-      - name: Add the temporary O2Switch SSH exception
-        env:
-          CPANEL_SERVER: ${{ secrets.CPANEL_SERVER }}
-          CPANEL_USERNAME: ${{ secrets.CPANEL_USERNAME }}
-          CPANEL_API_TOKEN: ${{ secrets.CPANEL_API_TOKEN }}
-        run: scripts/ci/o2-firewall.sh add '${{ steps.runner-ip.outputs.address }}' "$RUNNER_TEMP/o2-firewall-owned-ip"
-
-      - name: Deploy the exact validated commit
-        env:
-          DEPLOY_ENVIRONMENT: ${{ (github.event_name == 'workflow_dispatch' && inputs.deploy_target) || (github.ref == 'refs/heads/develop' && 'staging') || 'production' }}
-          DEPLOY_BRANCH: ${{ github.ref_name }}
-          DEPLOY_SHA: ${{ github.sha }}
-          APP_URL: ${{ vars.APP_URL }}
-          PREBUILT_FRONTEND_DIR: ${{ runner.temp }}/frontend-build
-          O2_REMOTE_PATH: ${{ vars.O2_REMOTE_PATH }}
-          O2_BACKUP_COMMAND: ${{ vars.O2_BACKUP_COMMAND }}
-          O2_WEB_USER: ${{ vars.O2_WEB_USER }}
-          O2_WEB_GROUP: ${{ vars.O2_WEB_GROUP }}
-          O2_POST_DEPLOY_HOOK: ${{ secrets.O2_POST_DEPLOY_HOOK }}
-          O2_SSH_HOST: ${{ secrets.O2_SSH_HOST }}
-          O2_SSH_USER: ${{ secrets.O2_SSH_USER }}
-          O2_SSH_PORT: ${{ vars.O2_SSH_PORT }}
-          O2_SSH_KEY_FILE: ${{ runner.temp }}/o2-deploy-key
-          O2_KNOWN_HOSTS_FILE: ${{ runner.temp }}/o2-known-hosts
-        run: scripts/ci/deploy-o2switch.sh
-
-      - name: Smoke test the deployed application
-        env:
-          DEPLOY_ENVIRONMENT: ${{ (github.event_name == 'workflow_dispatch' && inputs.deploy_target) || (github.ref == 'refs/heads/develop' && 'staging') || 'production' }}
-          APP_URL: ${{ vars.APP_URL }}
-          STAGING_BASIC_AUTH_USERNAME: ${{ secrets.STAGING_BASIC_AUTH_USERNAME }}
-          STAGING_BASIC_AUTH_PASSWORD: ${{ secrets.STAGING_BASIC_AUTH_PASSWORD }}
-        run: scripts/ci/http-smoke.sh
-
-      - name: Remove the temporary O2Switch SSH exception
-        if: always()
-        env:
-          CPANEL_SERVER: ${{ secrets.CPANEL_SERVER }}
-          CPANEL_USERNAME: ${{ secrets.CPANEL_USERNAME }}
-          CPANEL_API_TOKEN: ${{ secrets.CPANEL_API_TOKEN }}
-          RUNNER_IP: ${{ steps.runner-ip.outputs.address }}
-        run: |
-          set -u
-          marker="$RUNNER_TEMP/o2-firewall-owned-ip"
-          [ -n "$RUNNER_IP" ] && [ -f "$marker" ] || exit 0
-          [ "$(tr -d '\r\n' < "$marker")" = "$RUNNER_IP" ] || { printf 'Firewall ownership marker mismatch.\n' >&2; exit 1; }
-          cleanup_status=0
-          scripts/ci/o2-firewall.sh remove "$RUNNER_IP" in || cleanup_status=1
-          scripts/ci/o2-firewall.sh remove "$RUNNER_IP" out || cleanup_status=1
-          rm -f -- "$marker"
-          exit "$cleanup_status"
+      - name: Test Windows conversion tool
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/comic-conversion/tests/Test-ConvertCbrToCbz.ps1
