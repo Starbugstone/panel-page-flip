@@ -55,6 +55,7 @@ if [ "$#" -gt 0 ]; then
     WEB_USER="$7"
     WEB_GROUP="$8"
     prebuilt_frontend="$9"
+    deploy_script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
     SKIP_FRONTEND=0
     SKIP_COMPOSER=0
 fi
@@ -84,7 +85,7 @@ fi
 
 validate_runtime() {
     env -u APP_URL php -d display_errors=0 -d log_errors=0 \
-        "$(dirname "${BASH_SOURCE[0]}")/validate-deploy-runtime.php" "$APP_DIR" "$deploy_environment" "$APP_URL"
+        "$deploy_script_dir/validate-deploy-runtime.php" "$APP_DIR" "$deploy_environment" "$APP_URL"
 }
 
 if [ "$#" -gt 0 ]; then
@@ -115,7 +116,9 @@ fi
 
 log "Running pre-deploy backup"
 if [ "$#" -gt 0 ]; then
-    APP_DIR="$APP_DIR" DATABASE_URL="$backed_up_database_url" "$BACKUP_COMMAND"
+    # The current checkout can predate the hardened backup helper on the first deploy.
+    APP_DIR="$APP_DIR" DATABASE_URL="$backed_up_database_url" \
+        DEPLOY_BACKUP_HELPER="$deploy_script_dir/backup-comics.sh" "$BACKUP_COMMAND"
 
     git -C "$APP_DIR" fetch --no-tags origin "$ref"
     [ "$(git -C "$APP_DIR" rev-parse FETCH_HEAD)" = "$deploy_sha" ] \

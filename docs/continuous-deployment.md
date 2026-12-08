@@ -80,23 +80,27 @@ server's runtime configuration.
    Symfony configuration. Install production Composer dependencies once so the
    deployment can resolve the existing runtime with Symfony Dotenv before backup.
 4. Install one executable backup wrapper outside each checkout and web root.
-   Set a separate, writable `BACKUP_ROOT` for each environment and use the
-   current `scripts/server/backup-comics.sh` with that root. For example:
+   Set a separate, writable `BACKUP_ROOT` for each environment. Use the backup
+   helper supplied by CI so the first release can use the current safeguards
+   even when the live checkout still has an older script. For example:
 
    ```bash
    #!/usr/bin/env bash
    set -euo pipefail
    export BACKUP_ROOT=/home/ACCOUNT/backups/panel-page-flip-staging
-   exec "$APP_DIR/scripts/server/backup-comics.sh"
+   exec "${DEPLOY_BACKUP_HELPER:?Set the path to the current backup-comics.sh}"
    ```
 
-   The deploy supplies `APP_DIR` and the effective Symfony database URL to this
-   wrapper. For a manual backup test, supply `APP_DIR` yourself. Verify a restore
-   of the database and uploads together with the corresponding `APP_DATA_KEY`.
-5. Create the cPanel token through **Manage API Tokens** and test that its
-   `SshWhitelist/list` call succeeds with cPanel 2FA enabled. Review the SSH
-   fingerprint through a trusted channel and give the deploy identity access
-   to its checkout.
+   The deploy supplies `APP_DIR`, the effective Symfony database URL, and
+   `DEPLOY_BACKUP_HELPER` to this wrapper. For a manual backup test, provide
+   `APP_DIR` and set `DEPLOY_BACKUP_HELPER` to a copy of the current
+   `scripts/server/backup-comics.sh` on the host. Verify a restore of the
+   database and uploads together with the corresponding `APP_DATA_KEY`.
+5. Confirm that **Manage API Tokens** is available for your cPanel account.
+   Create the cPanel token and test that its `SshWhitelist/list` call succeeds
+   with cPanel 2FA enabled. If the tool is unavailable, confirm token access
+   with O2Switch before attempting the rollout. Review the SSH fingerprint
+   through a trusted channel and give the deploy identity access to its checkout.
 
 ### Staging isolation and access
 

@@ -89,7 +89,7 @@ printf -v remote_command 'bash -c %q deploy %q %q %q %q %q %q %q %q' \
 # --transform applies to the member name only; the inputs have no links.
 # shellcheck disable=SC2029 # The remote command is assembled and Bash-quoted locally.
 tar --transform='s|^\./|frontend/|;s|^\.$|frontend|' -czf - \
-    -C "$script_dir/server" server-deploy.sh validate-deploy-runtime.php \
+    -C "$script_dir/server" server-deploy.sh validate-deploy-runtime.php backup-comics.sh \
     -C "$PREBUILT_FRONTEND_DIR" . \
     | ssh "${ssh_options[@]}" "$O2_SSH_USER@$O2_SSH_HOST" "$remote_command"
 

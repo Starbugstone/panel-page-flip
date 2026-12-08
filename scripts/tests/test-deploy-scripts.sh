@@ -1161,6 +1161,10 @@ make_o2_release() {
   mkdir -p "$upstream/backend/public" "$artifact/assets" "$laptop" "$sandbox/runner"
   install_scripts "$upstream"
   install_scripts "$laptop"
+  write_script "$upstream/scripts/server/backup-comics.sh" <<'EOF'
+printf 'legacy-backup-run\n' >> "$EVENTS"
+exit 99
+EOF
   cp "$scripts_dir"/{deploy-o2switch,o2-http-smoke,o2-firewall}.sh "$laptop/scripts/"
   run git -C "$upstream" init -q --initial-branch=main
   assert_succeeded
@@ -1171,6 +1175,7 @@ make_o2_release() {
   git clone -q -- "$upstream" "$server"
   initial_sha="$(git -C "$server" rev-parse HEAD)"
   printf 'new tracked placeholder\n' > "$upstream/backend/public/index.html"
+  cp "$scripts_dir/server/backup-comics.sh" "$upstream/scripts/server/backup-comics.sh"
   git -C "$upstream" -c user.name=Fixture -c user.email=fixture@test.invalid commit -qam deployed
   validated_sha="$(git -C "$upstream" rev-parse HEAD)"
   git -C "$laptop" init -q
@@ -1189,11 +1194,13 @@ make_o2_release() {
   write_script "$backup" <<'EOF'
 printf 'backup-head=%s\n' "$(git -C "$APP_DIR" rev-parse HEAD)" >> "$EVENTS"
 grep -qF 'active frontend' "$APP_DIR/backend/public/index.html" || exit 99
-[ -z "${FAKE_BACKUP_FAILS:-}" ]
+[ -z "${FAKE_BACKUP_FAILS:-}" ] || exit 1
+export BACKUP_ROOT="$APP_DIR/../backup-store"
+exec "${DEPLOY_BACKUP_HELPER:?A validated backup helper is required}"
 EOF
   write_stub php <<'EOF'
 if [[ "$*" == *validate-deploy-runtime.php* ]]; then
-    printf 'runtime-database-fixture'
+    printf 'mysql://%s@%s/%s' fixture db.invalid fixture
 else
     printf 'php %s\n' "$*" >> "$EVENTS"
 fi
@@ -1279,6 +1286,8 @@ make_o2_release
 run_o2_release
 assert_succeeded
 assert_order "$events" "backup-head=$initial_sha" 'composer-run'
+assert_order "$events" 'mysqldump args=' 'composer-run'
+assert_lacks "$events" 'legacy-backup-run'
 assert_order "$events" 'composer-run' 'doctrine:migrations:migrate'
 [ "$(git -C "$server" rev-parse HEAD)" = "$validated_sha" ] || fail 'Server did not check out the validated commit.'
 cmp -s "$server/backend/public/.htaccess" "$scripts_dir/deploy/htaccess.dist" || fail 'Public rules changed.'
@@ -1287,6 +1296,8 @@ assert_exists "$server/backend/public/assets/new.js"
 assert_exists "$server/backend/public/assets/old.js"
 assert_contains "$server/backend/var/asset-retention.tsv" 'old.js'
 assert_exists "$server/backend/public/uploads/comic.cbz"
+[ "$(count_matching "$sandbox/backup-store/db" '*.sql.gz')" -eq 1 ] || fail 'Database backup was not published.'
+[ "$(count_matching "$sandbox/backup-store/uploads-snapshots" '????-??-??_??????')" -eq 1 ] || fail 'Uploads backup was not published.'
 assert_absent "$server/backend/public/error.php"
 assert_absent "$server/backend/public/deployment-commit.txt"
 [ "$(count_matching "$sandbox" '.panel-page-flip-deploy.*')" -eq 0 ] || fail 'Temporary release directory leaked.'
