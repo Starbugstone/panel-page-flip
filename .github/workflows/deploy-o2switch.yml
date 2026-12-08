@@ -1,0 +1,85 @@
+name: Deploy O2Switch
+
+on:
+  push:
+    branches: [main, develop]
+  workflow_dispatch:
+    inputs:
+      deploy_target:
+        description: Deployment target for the selected branch
+        required: true
+        default: validation-only
+        type: choice
+        options:
+          - validation-only
+          - staging
+          - production
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    uses: ./.github/workflows/build-frontend.yml
+    with:
+      app_url: ${{ github.ref == 'refs/heads/develop' && 'https://dev.comics.starbugstone.com' || 'https://comics.starbugstone.com' }}
+
+  deploy:
+    needs: validate
+    if: >-
+      (github.ref == 'refs/heads/main' &&
+        (github.event_name == 'push' || inputs.deploy_target == 'production')) ||
+      (github.ref == 'refs/heads/develop' &&
+        (github.event_name == 'push' || inputs.deploy_target == 'staging'))
+    runs-on: ubuntu-latest
+    concurrency:
+      group: o2switch-deploy-${{ github.ref_name }}
+      cancel-in-progress: false
+    environment:
+      name: ${{ github.ref == 'refs/heads/main' && 'production' || 'staging' }}
+      url: ${{ vars.APP_URL }}
+    steps:
+      - name: Check out the validated commit
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Download this run's validated frontend
+        uses: actions/download-artifact@v8
+        with:
+          name: frontend-build
+          path: ${{ runner.temp }}/frontend-build
+
+      - name: Deploy and smoke test
+        env:
+          DEPLOY_ENVIRONMENT: ${{ github.ref == 'refs/heads/main' && 'production' || 'staging' }}
+          DEPLOY_BRANCH: ${{ github.ref_name }}
+          DEPLOY_SHA: ${{ github.sha }}
+          PREBUILT_FRONTEND_DIR: ${{ runner.temp }}/frontend-build
+          APP_URL: ${{ vars.APP_URL }}
+          O2_REMOTE_PATH: ${{ vars.O2_REMOTE_PATH }}
+          O2_BACKUP_COMMAND: ${{ vars.O2_BACKUP_COMMAND }}
+          O2_WEB_USER: ${{ vars.O2_WEB_USER }}
+          O2_WEB_GROUP: ${{ vars.O2_WEB_GROUP }}
+          CPANEL_SERVER: ${{ secrets.CPANEL_SERVER }}
+          CPANEL_USERNAME: ${{ secrets.CPANEL_USERNAME }}
+          CPANEL_API_TOKEN: ${{ secrets.CPANEL_API_TOKEN }}
+          O2_SSH_HOST: ${{ secrets.O2_SSH_HOST }}
+          O2_SSH_USER: ${{ secrets.O2_SSH_USER }}
+          O2_SSH_PRIVATE_KEY: ${{ secrets.O2_SSH_PRIVATE_KEY }}
+          O2_SSH_KNOWN_HOSTS: ${{ secrets.O2_SSH_KNOWN_HOSTS }}
+          STAGING_BASIC_AUTH_USERNAME: ${{ secrets.STAGING_BASIC_AUTH_USERNAME }}
+          STAGING_BASIC_AUTH_PASSWORD: ${{ secrets.STAGING_BASIC_AUTH_PASSWORD }}
+        run: scripts/deploy-o2switch.sh
+
+      - name: Remove the temporary O2Switch SSH exception
+        if: always()
+        env:
+          CPANEL_SERVER: ${{ secrets.CPANEL_SERVER }}
+          CPANEL_USERNAME: ${{ secrets.CPANEL_USERNAME }}
+          CPANEL_API_TOKEN: ${{ secrets.CPANEL_API_TOKEN }}
+        run: |
+          marker="$RUNNER_TEMP/o2-firewall-owned-ip"
+          if [ -f "$marker" ]; then
+            scripts/o2-firewall.sh cleanup "$marker"
+          fi

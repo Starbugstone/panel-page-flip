@@ -335,15 +335,11 @@ policy.
 
 ### Continuous integration
 
-`.github/workflows/build-frontend.yml` ("Validate Application") runs everything
-above on pull requests into `main`, `develop`, `feature/**`, `docs/**`, `fix/**`
-and `ci/**`, and on pushes to `main` and `develop`. A weekly
-`security-audit.yml` re-runs the frontend and backend dependency audits on their
-own schedule.
-
-CI validates releases and deliberately does not deploy them: frontend and
-backend must ship together through the backup-gated release scripts described
-under [Production deployment](#production-deployment).
+**Validate Application** runs the checks above on pull requests into `main`,
+`develop`, `feature/**`, `docs/**`, `fix/**` and `ci/**`. **Deploy O2Switch** runs
+the same checks on pushes to `main` and `develop` before deploying the frontend
+and backend together. **Scheduled Dependency Audit** runs separately each week.
+[O2Switch deployment setup and rollout](docs/continuous-deployment.md)
 
 ## Dropbox integration
 

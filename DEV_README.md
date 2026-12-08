@@ -2086,19 +2086,12 @@ Both are documented in
 
 ## Production Deployment
 
-### CI does not deploy
+### O2Switch continuous deployment
 
-`.github/workflows/build-frontend.yml` is named **Validate Application** and is
-exactly that. It builds, lints, tests and audits both halves of the application
-on pull requests into `main`, `develop`, `feature/**`, `docs/**`, `fix/**` and
-`ci/**`, and on pushes to `main` and `develop`. It uploads the frontend build as
-an artifact and stops there.
-
-This is deliberate, and the workflow says so at the bottom of the file: frontend
-and backend changes can depend on each other, so they ship together through the
-backup-gated release scripts rather than one half being FTP'd on merge. An
-earlier version of this project did deploy the frontend automatically, and
-`deploy.md` still carries the lessons from what that cost.
+**Deploy O2Switch** runs all application checks before deploying `develop` to
+staging or `main` to production. Pull requests validate only. Frontend and
+backend ship together through the backup-gated SSH release path. See the
+[environment setup and staging-first rollout](docs/continuous-deployment.md).
 
 ### How a release actually goes out
 

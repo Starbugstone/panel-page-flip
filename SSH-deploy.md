@@ -867,54 +867,9 @@ releases.
 
 ## 9. GitHub Actions automation
 
-You can add a separate workflow that runs `deploy-ssh.sh` on every push to
-`main`. Do **not** replace `.github/workflows/build-frontend.yml` — that file
-runs validation on PRs/pushes and should stay.
-
-Create `.github/workflows/deploy-ssh.yml` (example only; not shipped):
-
-```yaml
-name: Deploy via SSH
-on:
-  push:
-    branches: [main]
-  workflow_dispatch:
-
-jobs:
-  deploy:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up SSH
-        uses: webfactory/ssh-agent@v0.9.0
-        with:
-          ssh-private-key: ${{ secrets.SSH_PRIVATE_KEY }}
-
-      - name: Add server to known_hosts
-        run: ssh-keyscan -p ${{ secrets.SSH_PORT }} ${{ secrets.SSH_HOST }} >> ~/.ssh/known_hosts
-
-      - name: Write .env.deploy
-        run: |
-          {
-            echo "SSH_HOST=${{ secrets.SSH_HOST }}"
-            echo "SSH_USER=${{ secrets.SSH_USER }}"
-            echo "SSH_PORT=${{ secrets.SSH_PORT }}"
-            echo "SSH_REMOTE_PATH=${{ secrets.SSH_REMOTE_PATH }}"
-            echo "SSH_GIT_BRANCH=main"
-            echo "SSH_WEB_USER=www-data"
-            echo "SSH_POST_DEPLOY_HOOK=${{ secrets.SSH_POST_DEPLOY_HOOK }}"
-            echo "SSH_BACKUP_COMMAND=${{ secrets.SSH_BACKUP_COMMAND }}"
-          } > scripts/.env.deploy
-          chmod 600 scripts/.env.deploy
-
-      - name: Deploy
-        run: ./scripts/deploy-ssh.sh
-```
-
-Required secrets: `SSH_PRIVATE_KEY`, `SSH_HOST`, `SSH_USER`, `SSH_PORT`,
-`SSH_REMOTE_PATH`, `SSH_POST_DEPLOY_HOOK`, `SSH_BACKUP_COMMAND`
-(typically `/var/www/comics/scripts/server/backup-comics.sh`).
+[O2Switch continuous deployment](docs/continuous-deployment.md) describes the
+staging and production environments, the backup-gated deployment workflow and
+its rollout. This guide covers manual SSH setup and recovery.
 
 ---
 
