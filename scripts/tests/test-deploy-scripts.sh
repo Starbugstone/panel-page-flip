@@ -1132,6 +1132,186 @@ assert_exists "$checkout/release/backend/public/_post-deploy.php"
 assert_absent "$checkout/release/backend/public/error.php"
 end_case
 
+# --- cases: automated O2Switch deployment --------------------------------
+
+begin_case 'O2Switch refuses missing staging secrets before network access'
+write_stub curl <<'EOF'
+printf 'curl-run\n' >> "$EVENTS"
+exit 99
+EOF
+run env -u STAGING_BASIC_AUTH_PASSWORD RUNNER_TEMP="$sandbox" \
+  DEPLOY_ENVIRONMENT=staging DEPLOY_BRANCH=develop DEPLOY_SHA=0000000000000000000000000000000000000000 \
+  APP_URL=https://test.invalid PREBUILT_FRONTEND_DIR="$sandbox/artifact" \
+  O2_REMOTE_PATH="$sandbox/server" O2_BACKUP_COMMAND="$sandbox/backup" \
+  CPANEL_SERVER=cpanel.invalid CPANEL_USERNAME=deploy CPANEL_API_TOKEN=fixture \
+  O2_SSH_HOST=test.invalid O2_SSH_USER=deploy O2_SSH_PRIVATE_KEY=fixture O2_SSH_KNOWN_HOSTS=fixture \
+  STAGING_BASIC_AUTH_USERNAME=smoke \
+  "$scripts_dir/deploy-o2switch.sh"
+assert_refused 'STAGING_BASIC_AUTH_PASSWORD'
+assert_lacks "$events" 'curl-run'
+assert_lacks "$events" 'ssh-args'
+end_case
+
+make_o2_release() {
+  laptop="$sandbox/laptop"
+  upstream="$sandbox/upstream"
+  server="$sandbox/server"
+  artifact="$sandbox/artifact"
+  backup="$sandbox/backup"
+  mkdir -p "$upstream/backend/public" "$artifact/assets" "$laptop" "$sandbox/runner"
+  install_scripts "$upstream"
+  install_scripts "$laptop"
+  cp "$scripts_dir"/{deploy-o2switch,o2-http-smoke,o2-firewall}.sh "$laptop/scripts/"
+  run git -C "$upstream" init -q --initial-branch=main
+  assert_succeeded
+  cp "$scripts_dir/deploy/htaccess.dist" "$upstream/backend/public/.htaccess"
+  printf 'old tracked placeholder\n' > "$upstream/backend/public/index.html"
+  git -C "$upstream" add .
+  git -C "$upstream" -c user.name=Fixture -c user.email=fixture@test.invalid commit -qm initial
+  git clone -q -- "$upstream" "$server"
+  initial_sha="$(git -C "$server" rev-parse HEAD)"
+  printf 'new tracked placeholder\n' > "$upstream/backend/public/index.html"
+  git -C "$upstream" -c user.name=Fixture -c user.email=fixture@test.invalid commit -qam deployed
+  validated_sha="$(git -C "$upstream" rev-parse HEAD)"
+  git -C "$laptop" init -q
+  git -C "$laptop" remote add origin "$upstream"
+  mkdir -p "$server/backend/public/"{assets,uploads}
+  printf 'production\n' > "$server/.panel-page-flip-environment"
+  printf 'server-local fixture\n' > "$server/backend/.env.local"
+  printf 'active frontend\n' > "$server/backend/public/index.html"
+  printf 'reader still needs this\n' > "$server/backend/public/assets/old.js"
+  printf 'upload\n' > "$server/backend/public/uploads/comic.cbz"
+  printf 'unsafe stale error page\n' > "$server/backend/public/error.php"
+  printf 'commit=%s\napp_url=https://test.invalid\n' "$validated_sha" > "$artifact/deployment-commit.txt"
+  printf '<script src="/assets/new.js"></script><div id="root"></div>\n' > "$artifact/index.html"
+  printf 'new chunk\n' > "$artifact/assets/new.js"
+  printf 'User-agent: *\nAllow: /\n' > "$artifact/robots.txt"
+  write_script "$backup" <<'EOF'
+printf 'backup-head=%s\n' "$(git -C "$APP_DIR" rev-parse HEAD)" >> "$EVENTS"
+grep -qF 'active frontend' "$APP_DIR/backend/public/index.html" || exit 99
+[ -z "${FAKE_BACKUP_FAILS:-}" ]
+EOF
+  write_stub php <<'EOF'
+if [[ "$*" == *validate-deploy-runtime.php* ]]; then
+    printf 'runtime-database-fixture'
+else
+    printf 'php %s\n' "$*" >> "$EVENTS"
+fi
+EOF
+  write_stub composer <<'EOF'
+printf 'composer-run\n' >> "$EVENTS"
+EOF
+  write_stub ssh-keygen <<'EOF'
+exit 0
+EOF
+  write_stub curl <<'EOF'
+while [ "$#" -gt 1 ]; do
+    case "$1" in
+        --output) body="$2"; shift ;;
+        --dump-header) headers="$2"; shift ;;
+    esac
+    shift
+done
+default_whitelist='{"status":1,"data":{"list":[]}}'
+case "$1" in
+    https://api.ipify.org) printf '192.0.2.42' ;;
+    */SshWhitelist/list) printf '%s' "${FAKE_WHITELIST:-$default_whitelist}" ;;
+    */SshWhitelist/add\?*)
+        printf 'firewall-add\n' >> "$EVENTS"
+        printf '{"status":1}'
+        ;;
+    */SshWhitelist/remove\?*)
+        printf 'firewall-%s\n' "${1##*=}" >> "$EVENTS"
+        printf '{"status":1}'
+        ;;
+    https://test.invalid/)
+        printf '<script src="/assets/new.js"></script><div id="root"></div>\n' > "$body"
+        : > "$headers"
+        printf 200
+        ;;
+    https://test.invalid/assets/new.js)
+        printf 'Content-Type: application/javascript\r\n' > "$headers"
+        printf 200
+        ;;
+    https://test.invalid/api/public-config)
+        printf 'Content-Type: application/json\r\n' > "$headers"
+        printf 200
+        ;;
+    *) exit 92 ;;
+esac
+EOF
+}
+
+run_o2_release() {
+  run env GIT_ALLOW_PROTOCOL=file RUNNER_TEMP="$sandbox/runner" DEPLOY_ENVIRONMENT=production \
+    DEPLOY_BRANCH=main DEPLOY_SHA="$validated_sha" APP_URL=https://test.invalid PREBUILT_FRONTEND_DIR="$artifact" \
+    O2_REMOTE_PATH="$server" O2_BACKUP_COMMAND="$backup" O2_WEB_USER="$(id -un)" O2_WEB_GROUP="$(id -gn)" \
+    CPANEL_SERVER=cpanel.invalid CPANEL_USERNAME=deploy CPANEL_API_TOKEN=fixture O2_SSH_HOST=test.invalid \
+    O2_SSH_USER=deploy O2_SSH_PRIVATE_KEY=fixture O2_SSH_KNOWN_HOSTS=fixture \
+    "$@" "$laptop/scripts/deploy-o2switch.sh"
+}
+
+begin_case 'unconfirmed firewall ownership never starts SSH or removes an operator exception'
+make_o2_release
+run_o2_release FAKE_WHITELIST='{"status":1,"data":{"list":[{"port":22,"address":"192.0.2.42"}]}}'
+assert_refused 'is already whitelisted'
+assert_lacks "$events" 'firewall-add'
+assert_lacks "$events" 'ssh-args'
+assert_absent "$sandbox/runner/o2-firewall-owned-ip"
+end_case
+
+begin_case 'O2Switch backup failure leaves Git HEAD, public files and uploads intact'
+make_o2_release
+run_o2_release FAKE_BACKUP_FAILS=1
+assert_refused 'Running pre-deploy backup'
+assert_contains "$events" "backup-head=$initial_sha"
+[ "$(git -C "$server" rev-parse HEAD)" = "$initial_sha" ] || fail 'Checkout changed before a successful backup.'
+assert_contains "$server/backend/public/index.html" 'active frontend'
+assert_exists "$server/backend/public/uploads/comic.cbz"
+assert_absent "$server/backend/public/assets/new.js"
+assert_lacks "$events" 'composer-run'
+assert_lacks "$events" 'doctrine:migrations:migrate'
+[ "$(count_matching "$sandbox" '.panel-page-flip-deploy.*')" -eq 0 ] || fail 'Temporary release directory leaked.'
+end_case
+
+begin_case 'O2Switch installs the validated commit and keeps hardened public rules, old chunks and uploads'
+make_o2_release
+run_o2_release
+assert_succeeded
+assert_order "$events" "backup-head=$initial_sha" 'composer-run'
+assert_order "$events" 'composer-run' 'doctrine:migrations:migrate'
+[ "$(git -C "$server" rev-parse HEAD)" = "$validated_sha" ] || fail 'Server did not check out the validated commit.'
+cmp -s "$server/backend/public/.htaccess" "$scripts_dir/deploy/htaccess.dist" || fail 'Public rules changed.'
+assert_contains "$server/backend/public/index.html" '/assets/new.js'
+assert_exists "$server/backend/public/assets/new.js"
+assert_exists "$server/backend/public/assets/old.js"
+assert_contains "$server/backend/var/asset-retention.tsv" 'old.js'
+assert_exists "$server/backend/public/uploads/comic.cbz"
+assert_absent "$server/backend/public/error.php"
+assert_absent "$server/backend/public/deployment-commit.txt"
+[ "$(count_matching "$sandbox" '.panel-page-flip-deploy.*')" -eq 0 ] || fail 'Temporary release directory leaked.'
+run env CPANEL_SERVER=cpanel.invalid CPANEL_USERNAME=deploy CPANEL_API_TOKEN=fixture \
+    "$laptop/scripts/o2-firewall.sh" cleanup "$sandbox/runner/o2-firewall-owned-ip"
+assert_succeeded
+assert_contains "$events" 'firewall-in'
+assert_contains "$events" 'firewall-out'
+assert_absent "$sandbox/runner/o2-firewall-owned-ip"
+end_case
+
+begin_case 'O2Switch refuses to change live files if the deployment branch advances during backup'
+make_o2_release
+write_script "$backup" <<'EOF'
+printf 'backup-run\n' >> "$EVENTS"
+git -C "$FAKE_UPSTREAM" -c user.name=Fixture -c user.email=fixture@test.invalid commit -qm next --allow-empty
+EOF
+run_o2_release FAKE_UPSTREAM="$upstream"
+assert_refused 'Validated SHA was superseded during backup'
+assert_contains "$events" 'backup-run'
+[ "$(git -C "$server" rev-parse HEAD)" = "$initial_sha" ] || fail 'Checkout moved to a superseded commit.'
+assert_contains "$server/backend/public/index.html" 'active frontend'
+assert_lacks "$events" 'composer-run'
+end_case
+
 # --- cases: what the repository itself ships ----------------------------
 
 begin_case 'the repository ships no public diagnostic page'

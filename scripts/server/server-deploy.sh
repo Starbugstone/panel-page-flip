@@ -41,6 +41,24 @@
 
 set -euo pipefail
 
+# CI uploads this entry point next to the validated frontend. The normal
+# operator invocation continues to use the environment and build with Node.
+prebuilt_frontend=""
+if [ "$#" -gt 0 ]; then
+    [ "$#" -eq 9 ] || { printf 'Invalid automated deployment arguments.\n' >&2; exit 1; }
+    APP_DIR="$1"
+    deploy_environment="$2"
+    deploy_branch="$3"
+    deploy_sha="$4"
+    APP_URL="$5"
+    BACKUP_COMMAND="$6"
+    WEB_USER="$7"
+    WEB_GROUP="$8"
+    prebuilt_frontend="$9"
+    SKIP_FRONTEND=0
+    SKIP_COMPOSER=0
+fi
+
 # ---- defaults ---------------------------------------------------------------
 : "${APP_DIR:?APP_DIR must be set (e.g. /var/www/comics)}"
 WEB_USER="${WEB_USER:-www-data}"
@@ -63,8 +81,68 @@ if [ ! -f "$APP_DIR/backend/.env.local" ] && [ ! -f "$APP_DIR/backend/.env.prod.
 fi
 
 [ -n "$BACKUP_COMMAND" ] || fail "BACKUP_COMMAND must back up the production database and uploads before deployment."
+
+validate_runtime() {
+    env -u APP_URL php -d display_errors=0 -d log_errors=0 \
+        "$(dirname "${BASH_SOURCE[0]}")/validate-deploy-runtime.php" "$APP_DIR" "$deploy_environment" "$APP_URL"
+}
+
+if [ "$#" -gt 0 ]; then
+    case "$deploy_environment:$deploy_branch" in
+        staging:develop|production:main) ;;
+        *) fail "Invalid automated deployment environment and branch." ;;
+    esac
+    [[ "$deploy_sha" =~ ^[0-9a-f]{40}$ ]] || fail "A full validated commit SHA is required."
+    [[ "$BACKUP_COMMAND" =~ ^(/[A-Za-z0-9._-]+)+$ && "$BACKUP_COMMAND/" != */../* && "$BACKUP_COMMAND/" != */./* \
+        && -x "$BACKUP_COMMAND" && -f "$BACKUP_COMMAND" ]] || fail "O2_BACKUP_COMMAND must point to an executable backup file."
+    identity="$APP_DIR/.panel-page-flip-environment"
+    [[ -f "$identity" && "$(cat "$identity")" = "$deploy_environment" ]] \
+        || fail "Checkout identity marker does not match the deployment environment."
+    ref="refs/heads/$deploy_branch"
+    git_dir="$(git -C "$APP_DIR" rev-parse --absolute-git-dir)"
+    exec 9>"$git_dir/panel-page-flip-deploy.lock"
+    flock -n 9 || fail "Another automated deploy is in progress on this checkout."
+    if ! git -C "$APP_DIR" diff --cached --quiet || \
+        ! git -C "$APP_DIR" diff --quiet HEAD -- . ':(exclude)backend/public/index.html'; then
+        fail "Deployment checkout has local source changes."
+    fi
+    remote_head="$(git -C "$APP_DIR" ls-remote --exit-code origin "$ref")"
+    [ "$remote_head" = "$deploy_sha"$'\t'"$ref" ] || fail "Validated SHA was superseded before backup."
+    cmp -s "$prebuilt_frontend/deployment-commit.txt" <(printf 'commit=%s\napp_url=%s\n' "$deploy_sha" "$APP_URL") \
+        || fail "Frontend artifact does not match the validated SHA and site."
+    backed_up_database_url="$(validate_runtime)" || fail "Could not verify the effective runtime configuration."
+fi
+
 log "Running pre-deploy backup"
-eval "$BACKUP_COMMAND"
+if [ "$#" -gt 0 ]; then
+    APP_DIR="$APP_DIR" DATABASE_URL="$backed_up_database_url" "$BACKUP_COMMAND"
+
+    git -C "$APP_DIR" fetch --no-tags origin "$ref"
+    [ "$(git -C "$APP_DIR" rev-parse FETCH_HEAD)" = "$deploy_sha" ] \
+        || fail "Validated SHA was superseded during backup. Live files were left in place."
+    git -C "$APP_DIR" merge-base --is-ancestor HEAD "$deploy_sha" \
+        || fail "Current checkout is ahead of or diverged from the validated branch."
+
+    # Git tracks a development placeholder. Preserve the active build when
+    # the placeholder itself changes between the two commits.
+    saved_index="$(dirname "$prebuilt_frontend")/live-index.html"
+    if ! git -C "$APP_DIR" diff --quiet HEAD "$deploy_sha" -- backend/public/index.html; then
+        cp "$APP_DIR/backend/public/index.html" "$saved_index"
+        git -C "$APP_DIR" restore --worktree -- backend/public/index.html
+    fi
+    checkout_status=0
+    git -C "$APP_DIR" checkout --detach --no-overwrite-ignore "$deploy_sha" || checkout_status=$?
+    if [ -f "$saved_index" ]; then
+        mv -f "$saved_index" "$APP_DIR/backend/public/index.html"
+    fi
+    [ "$checkout_status" -eq 0 ] || fail "Could not switch to the validated commit."
+    [ "$(git -C "$APP_DIR" rev-parse HEAD)" = "$deploy_sha" ] || fail "Server HEAD does not match the validated SHA."
+    current_database_url="$(validate_runtime)" || fail "Could not verify runtime configuration after checkout."
+    [ "$current_database_url" = "$backed_up_database_url" ] || fail "Runtime database differs from the pre-deploy backup."
+    unset backed_up_database_url current_database_url
+else
+    eval "$BACKUP_COMMAND"
+fi
 
 # =============================================================================
 # 0) Production public-file policy
@@ -80,12 +158,12 @@ rm -f "$public_dir/error.php"
 
 # Removes what the previous release needed once ASSET_RETENTION_DAYS have passed.
 prune_superseded_assets() {
-    local ledger="$APP_DIR/backend/var/asset-retention.tsv"
+    local source="$1" ledger="$APP_DIR/backend/var/asset-retention.tsv"
     local work name
     work="$(mktemp -d)"
     # shellcheck disable=SC2064 # Expanded now: $work is local to this function.
     trap "rm -rf '$work'" RETURN
-    ls -1A "$APP_DIR/frontend/dist/assets" > "$work/live"
+    ls -1A "$source/assets" > "$work/live"
     ls -1A "$public_dir/assets" > "$work/present"
     bash "$APP_DIR/scripts/asset-retention.sh" "$work/live" "$work/present" "$ledger" "$work/ledger.next" "$work/expired" || return 1
     while IFS= read -r name; do
@@ -118,7 +196,25 @@ fi
 # =============================================================================
 # 2) Frontend
 # =============================================================================
-if [ "$SKIP_FRONTEND" != "1" ]; then
+if [ -n "$prebuilt_frontend" ]; then
+    log "Installing the validated frontend while retaining previous assets"
+    mkdir -p "$public_dir/assets"
+    cp -a "$prebuilt_frontend/assets/." "$public_dir/assets/"
+    if [ -d "$prebuilt_frontend/tools" ]; then
+        mkdir -p "$public_dir/tools"
+        cp -a "$prebuilt_frontend/tools/." "$public_dir/tools/"
+    fi
+    find "$prebuilt_frontend" -maxdepth 1 -type f \( -name 'favicon*' -o -name 'apple-touch-icon.png' \
+        -o -name 'placeholder.svg' -o -name 'sitemap.xml' \) -exec cp -at "$public_dir/" {} +
+    if [ "$deploy_environment" = staging ]; then
+        printf 'User-agent: *\nDisallow: /\n' > "$prebuilt_frontend/robots.txt"
+    fi
+    cp "$prebuilt_frontend/robots.txt" "$public_dir/robots.txt"
+    index_next="$(mktemp "$public_dir/.index.XXXXXXXX")"
+    install -m 644 "$prebuilt_frontend/index.html" "$index_next"
+    mv -f "$index_next" "$public_dir/index.html"
+    prune_superseded_assets "$prebuilt_frontend" || warn "Could not prune superseded assets; they stay on the server until the next deploy."
+elif [ "$SKIP_FRONTEND" != "1" ]; then
     : "${APP_URL:?APP_URL must be set when building the frontend (e.g. https://comics.example.com)}"
     if [ -d "$APP_DIR/frontend" ] && command -v npm >/dev/null 2>&1; then
         log "npm ci && npm run build"
@@ -138,7 +234,7 @@ if [ "$SKIP_FRONTEND" != "1" ]; then
         cp -a "$APP_DIR/frontend/dist/assets/." "$public_dir/assets/"
         find "$APP_DIR/frontend/dist" -maxdepth 1 -type f -exec cp -a {} "$public_dir/" \;
         # Tidying up must not fail the deployment; it can try again next time.
-        prune_superseded_assets || warn "Could not prune superseded assets; they stay on the server until the next deploy."
+        prune_superseded_assets "$APP_DIR/frontend/dist" || warn "Could not prune superseded assets; they stay on the server until the next deploy."
     else
         warn "Frontend skipped: $APP_DIR/frontend missing or npm not installed."
         warn "Make sure backend/public/index.html + assets/ are already present."

@@ -169,7 +169,7 @@ and is not part of the workflow.
 
 ## What CI enforces
 
-`.github/workflows/build-frontend.yml` ("Validate Application") runs every command on this page — both halves — on pull requests into `main`, `develop`, `feature/**`, `docs/**`, `fix/**` and `ci/**`, and on pushes to `main` and `develop`. It validates and does not deploy.
+`.github/workflows/build-frontend.yml` ("Validate Application") runs every command on this page — both halves — on pull requests into `main`, `develop`, `feature/**`, `docs/**`, `fix/**` and `ci/**`. **Deploy O2Switch** calls the full validation workflow on pushes to `main` and `develop` and waits for every job before deploying. See [O2Switch continuous deployment](continuous-deployment.md).
 
 Follow [AGENTS.md](../AGENTS.md) for verification scope: run relevant checks
 locally, expand them when the change could affect other areas, and require

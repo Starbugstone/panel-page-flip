@@ -7,15 +7,13 @@ on:
   # the one at the bottom — leaving the rest reviewed by nothing until they are
   # retargeted.
   #
-  # `develop` is an integration branch: work that wants manual testing on a real
-  # deployment lands there first and reaches main as one merge. It has to be a
-  # base here, or every PR into it is reviewed by nothing — and it has to be a
-  # push branch too, because what gets manually tested is the accumulated
-  # branch, not any single PR that went into it.
   pull_request:
     branches: [main, develop, 'feature/**', 'docs/**', 'fix/**', 'ci/**']
-  push:
-    branches: [main, develop]
+  workflow_call:
+    inputs:
+      app_url:
+        type: string
+        required: true
   workflow_dispatch:
 
 permissions:
@@ -23,11 +21,13 @@ permissions:
 
 concurrency:
   group: frontend-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   validate-frontend:
     runs-on: ubuntu-latest
+    env:
+      APP_URL: ${{ inputs.app_url || 'https://comics.starbugstone.com' }}
 
     defaults:
       run:
@@ -98,14 +98,14 @@ jobs:
       - name: Build production frontend
         run: npm run build
         env:
-          APP_URL: https://comics.starbugstone.com
           VITE_BUILD_ID: ${{ github.run_id }}
           VITE_BUILD_TIME: ${{ github.event.head_commit.timestamp }}
 
       - name: Validate generated sitemap, robots and canonical metadata
         run: npm run check:seo
-        env:
-          APP_URL: https://comics.starbugstone.com
+
+      - name: Record frontend build provenance
+        run: printf 'commit=%s\napp_url=%s\n' "$GITHUB_SHA" "$APP_URL" > dist/deployment-commit.txt
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v7
@@ -186,6 +186,3 @@ jobs:
       - name: Test Windows conversion tool
         shell: powershell
         run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/comic-conversion/tests/Test-ConvertCbrToCbz.ps1
-
-# Production is deliberately not deployed from this workflow. Frontend and
-# backend changes must ship together through the backup-gated release scripts.
