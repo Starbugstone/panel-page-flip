@@ -1139,12 +1139,13 @@ write_stub curl <<'EOF'
 printf 'curl-run\n' >> "$EVENTS"
 exit 99
 EOF
-run env RUNNER_TEMP="$sandbox" DEPLOY_ENVIRONMENT=staging DEPLOY_BRANCH=develop DEPLOY_SHA=0000000000000000000000000000000000000000 \
+run env -u STAGING_BASIC_AUTH_PASSWORD RUNNER_TEMP="$sandbox" \
+  DEPLOY_ENVIRONMENT=staging DEPLOY_BRANCH=develop DEPLOY_SHA=0000000000000000000000000000000000000000 \
   APP_URL=https://test.invalid PREBUILT_FRONTEND_DIR="$sandbox/artifact" \
   O2_REMOTE_PATH="$sandbox/server" O2_BACKUP_COMMAND="$sandbox/backup" \
   CPANEL_SERVER=cpanel.invalid CPANEL_USERNAME=deploy CPANEL_API_TOKEN=fixture \
   O2_SSH_HOST=test.invalid O2_SSH_USER=deploy O2_SSH_PRIVATE_KEY=fixture O2_SSH_KNOWN_HOSTS=fixture \
-  STAGING_BASIC_AUTH_USERNAME=smoke STAGING_BASIC_AUTH_PASSWORD= \
+  STAGING_BASIC_AUTH_USERNAME=smoke \
   "$scripts_dir/deploy-o2switch.sh"
 assert_refused 'STAGING_BASIC_AUTH_PASSWORD'
 assert_lacks "$events" 'curl-run'
@@ -1192,7 +1193,7 @@ grep -qF 'active frontend' "$APP_DIR/backend/public/index.html" || exit 99
 EOF
   write_stub php <<'EOF'
 if [[ "$*" == *validate-deploy-runtime.php* ]]; then
-    printf 'mysql://fixture:synthetic@db.invalid/fixture'
+    printf 'runtime-database-fixture'
 else
     printf 'php %s\n' "$*" >> "$EVENTS"
 fi
