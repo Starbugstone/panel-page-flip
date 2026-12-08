@@ -149,6 +149,7 @@ cd backend
 composer validate --strict
 composer audit --locked --no-dev
 php bin/console lint:container --env=test
+php bin/console lint:yaml config --parse-tags
 php bin/console lint:twig templates   # all Twig; currently mail
 php bin/console doctrine:schema:validate --env=test
 composer analyse      # PHPStan
@@ -167,9 +168,54 @@ extensions and no baseline. A finding must be resolved in the code or explained
 by a narrowly scoped type assertion; generating a baseline would hide new debt
 and is not part of the workflow.
 
+## Repository checks
+
+The `validate-repository` job checks files that no application suite reads.
+Each tool runs from the same pinned image in CI and locally, from the
+repository root:
+
+```bash
+# GitHub Actions workflows; also shellchecks every run: block
+docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:1.7.12 -no-color
+
+# Dockerfiles, with the rules in .hadolint.yaml
+for f in docker/*/Dockerfile; do
+  docker run --rm -i -v "$PWD/.hadolint.yaml:/.config/hadolint.yaml:ro" \
+    hadolint/hadolint:v2.15.1 hadolint --config /.config/hadolint.yaml - < "$f"
+done
+
+# The Compose file
+docker compose config --quiet
+
+# Relative links and #anchors between Markdown files (offline: external URLs
+# are not fetched)
+docker run --rm -v "$PWD:/input:ro" -w /input lycheeverse/lychee:0.24.2 \
+  --offline --include-fragments --hidden --no-progress \
+  --exclude-path node_modules --exclude-path backend/vendor './**/*.md'
+```
+
+hadolint fails on warnings and reports info-level suggestions without failing.
+`.hadolint.yaml` turns off exactly two rules, DL3008 and DL3018 (pin distro
+package versions): the base image tag is the pin, and package-level pins break
+the build whenever the distribution's repository moves on.
+
+### Security scanning
+
+- **CodeQL** (`.github/workflows/codeql.yml`) analyses the JavaScript and
+  TypeScript sources and the workflows with the `security-extended` queries on
+  pull requests, on pushes to `main` and `develop`, and weekly. Findings appear
+  under Security → Code scanning and on the pull request. CodeQL has no PHP
+  support; PHPStan is the backend's static analysis.
+- **Dependency Review** (`.github/workflows/dependency-review.yml`) fails a
+  pull request that adds or upgrades to a runtime dependency with a published
+  advisory of any severity, in `package-lock.json` or `composer.lock`. Like the
+  audit commands above, it does not block on development-only packages.
+
 ## What CI enforces
 
-`.github/workflows/build-frontend.yml` ("Validate Application") runs every command on this page — both halves — on pull requests into `main`, `develop`, `feature/**`, `docs/**`, `fix/**` and `ci/**`, and on pushes to `main` and `develop`. It validates and does not deploy.
+`.github/workflows/build-frontend.yml` ("Validate Application") runs every command on this page — both halves — on pull requests into `main`, `develop`, `feature/**`, `docs/**`, `fix/**` and `ci/**`, and on pushes to `main` and `develop`. It validates and does not deploy. CodeQL
+and Dependency Review run as their own workflows, described under
+[Security scanning](#security-scanning).
 
 Follow [AGENTS.md](../AGENTS.md) for verification scope: run relevant checks
 locally, expand them when the change could affect other areas, and require

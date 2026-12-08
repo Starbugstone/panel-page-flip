@@ -114,6 +114,48 @@ jobs:
           path: frontend/dist
           retention-days: 7
 
+  # Files no application suite reads: the workflows themselves, the images the
+  # stack builds from, the Compose file and the documentation's links. Each tool
+  # runs from a pinned image so a local run gives the same answer as CI.
+  validate-repository:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # A typo in an expression or a job reference only shows up when that
+      # path runs. actionlint also shellchecks every run: block.
+      - name: Lint GitHub Actions workflows
+        run: docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:1.7.12 -no-color
+
+      # Rules and the two deliberate exceptions live in .hadolint.yaml.
+      - name: Lint Dockerfiles
+        run: |
+          status=0
+          for dockerfile in docker/*/Dockerfile; do
+            echo "::group::$dockerfile"
+            docker run --rm -i -v "$PWD/.hadolint.yaml:/.config/hadolint.yaml:ro" \
+              hadolint/hadolint:v2.15.1 hadolint --config /.config/hadolint.yaml - < "$dockerfile" || status=1
+            echo "::endgroup::"
+          done
+          exit "$status"
+
+      - name: Validate Docker Compose file
+        run: docker compose config --quiet
+
+      # Offline: relative links and #anchors between the repository's own
+      # Markdown files. External URLs are not fetched, so a third-party outage
+      # cannot fail a build.
+      - name: Check Markdown links
+        run: >-
+          docker run --rm -v "$PWD:/input:ro" -w /input lycheeverse/lychee:0.24.2
+          --offline --include-fragments --hidden --no-progress
+          --exclude-path node_modules --exclude-path backend/vendor
+          './**/*.md'
+
   validate-backend:
     runs-on: ubuntu-latest
 
@@ -158,6 +200,9 @@ jobs:
           docker compose exec -T php composer validate --strict
           docker compose exec -T php composer audit --locked --no-dev
           docker compose exec -T php php bin/console lint:container --env=test
+          # Service, route and package configuration, with Symfony's custom
+          # tags (!php/const and friends) parsed rather than rejected.
+          docker compose exec -T php php bin/console lint:yaml config --parse-tags
           # Nothing renders a template on a request, so a broken one shows up
           # only in the mail that failed to send. A dead base template sat here
           # calling importmap() long after the asset mapper went.
