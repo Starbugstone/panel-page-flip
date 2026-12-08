@@ -30,6 +30,23 @@ HEADER
     printf '%s' "$response"
 }
 
+whitelist_contains() {
+    local response
+    response="$(request list)" || return 2
+    python3 -c '
+import json
+import sys
+try:
+    entries = json.load(sys.stdin)["data"]["list"]
+    if not isinstance(entries, list):
+        sys.exit(2)
+    matches = [entry["address"] == sys.argv[1] and int(entry["port"]) == 22 for entry in entries]
+except (ValueError, KeyError, TypeError):
+    sys.exit(2)
+sys.exit(0 if any(matches) else 1)
+' "$1" <<< "$response" 2>/dev/null
+}
+
 for name in CPANEL_SERVER CPANEL_USERNAME CPANEL_API_TOKEN; do
     [ -n "${!name:-}" ] || fail "Required setting $name is missing."
 done
@@ -43,27 +60,21 @@ case "${1:-}" in
         marker="$3"
         validate_ipv4 "$address"
         [ ! -e "$marker" ] || fail 'A firewall ownership marker already exists.'
-        list_response="$(request list)"
-        if python3 -c '
-import json
-import sys
-try:
-    entries = json.load(sys.stdin)["data"]["list"]
-    if not isinstance(entries, list):
-        sys.exit(2)
-    matches = [entry["address"] == sys.argv[1] and int(entry["port"]) == 22 for entry in entries]
-except (ValueError, KeyError, TypeError):
-    sys.exit(2)
-sys.exit(0 if any(matches) else 1)
-' "$address" <<< "$list_response" 2>/dev/null; then
+        if whitelist_contains "$address"; then
             fail "Runner IP $address is already whitelisted."
         else
             [ "$?" -eq 1 ] || fail 'O2Switch whitelist list response has an unexpected shape.'
         fi
+        # cPanel can save an exception even if the runner receives no confirmation.
+        (umask 077; set -o noclobber; printf '%s\n' "$address" > "$marker") \
+            || fail 'Could not record firewall cleanup intent.'
         printf 'Requesting a temporary SSH exception for %s.\n' "$address"
-        request add "?address=$address&port=22" >/dev/null \
-            || fail "Could not confirm ownership of the exception for $address. Inspect the cPanel whitelist."
-        printf '%s\n' "$address" > "$marker"
+        if ! request add "?address=$address&port=22" >/dev/null; then
+            if whitelist_contains "$address"; then
+                fail "cPanel listed the SSH exception for $address without confirming activation. Cleanup will attempt both directions."
+            fi
+            fail "Could not confirm the SSH exception for $address. Cleanup will attempt both directions."
+        fi
         ;;
     cleanup)
         marker="$2"
@@ -73,9 +84,14 @@ sys.exit(0 if any(matches) else 1)
         for direction in in out; do
             request remove "?address=$address&port=22&direction=$direction" >/dev/null || cleanup_failed=1
         done
-        [ "$cleanup_failed" -eq 0 ] || fail "Cleanup failed. Inspect both SSH exception directions for $address in cPanel."
+        if [ "$cleanup_failed" -ne 0 ]; then
+            # A direction can already be absent after a rejected add or a partial cleanup.
+            if whitelist_contains "$address" || [ "$?" -ne 1 ]; then
+                fail "Cleanup failed. Inspect both SSH exception directions for $address in cPanel."
+            fi
+        fi
         rm -f -- "$marker"
-        printf 'Removed the SSH exception for %s.\n' "$address"
+        printf 'No SSH exception remains for %s.\n' "$address"
         ;;
     *) fail 'Usage: o2-firewall.sh add IPv4 MARKER | cleanup MARKER' ;;
 esac

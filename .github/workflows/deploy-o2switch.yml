@@ -32,6 +32,7 @@ jobs:
       (github.ref == 'refs/heads/develop' &&
         (github.event_name == 'push' || inputs.deploy_target == 'staging'))
     runs-on: ubuntu-latest
+    timeout-minutes: 50
     concurrency:
       group: o2switch-deploy-${{ github.ref_name }}
       cancel-in-progress: false
@@ -40,17 +41,21 @@ jobs:
       url: ${{ vars.APP_URL }}
     steps:
       - name: Check out the validated commit
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 2
         with:
           persist-credentials: false
 
       - name: Download this run's validated frontend
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        timeout-minutes: 4
         with:
           name: frontend-build
           path: ${{ runner.temp }}/frontend-build
 
       - name: Deploy and smoke test
+        # Leave time for the cleanup step to run even after a deploy timeout.
+        timeout-minutes: 35
         env:
           DEPLOY_ENVIRONMENT: ${{ github.ref == 'refs/heads/main' && 'production' || 'staging' }}
           DEPLOY_BRANCH: ${{ github.ref_name }}
@@ -74,6 +79,7 @@ jobs:
 
       - name: Remove the temporary O2Switch SSH exception
         if: always()
+        timeout-minutes: 4
         env:
           CPANEL_SERVER: ${{ secrets.CPANEL_SERVER }}
           CPANEL_USERNAME: ${{ secrets.CPANEL_USERNAME }}

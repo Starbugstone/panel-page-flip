@@ -6,7 +6,6 @@ on:
   # the base branch, and a stack of four PRs runs its tests exactly once — on
   # the one at the bottom — leaving the rest reviewed by nothing until they are
   # retargeted.
-  #
   pull_request:
     branches: [main, develop, 'feature/**', 'docs/**', 'fix/**', 'ci/**']
   workflow_call:
@@ -90,6 +89,10 @@ jobs:
       - name: Test Unix conversion tool
         working-directory: .
         run: scripts/comic-conversion/tests/test-convert-cbr-to-cbz.sh
+
+      - name: Install locked PHP dependencies for the deployment runtime test
+        working-directory: backend
+        run: composer install --no-dev --no-plugins --no-scripts --no-interaction --no-progress
 
       - name: Test deployment scripts
         working-directory: .

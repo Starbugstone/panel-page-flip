@@ -13,6 +13,26 @@ branch. Staging's push trigger can be proved before that first promotion.
 
 ## GitHub setup
 
+Before enabling production, choose how staging and production will be isolated.
+
+- **Preferred** — Use separate O2Switch/cPanel accounts with distinct Unix
+  users, deploy keys and API tokens. Give each account access only to its own
+  checkout, runtime configuration and backups.
+- **Shared account** — The staging SSH key and staging PHP code can access the
+  production checkout and its `.env.local` when they run as the same Unix
+  user. Separate directories, databases and GitHub environments do not change
+  those filesystem permissions. Treat write access to `develop` as production
+  access. Before enabling production, the owner must apply these settings in
+  **Settings → Rules → Rulesets**.
+  - Set **protect develop** to **Active** and confirm it targets `develop`.
+    Clear **Restrict updates** so reviewed PRs can update the branch.
+  - On **protect develop** and **main protection**, enable **Require a pull
+    request before merging**, set **Required approvals** to at least **1**,
+    enable **Dismiss stale pull request approvals when new commits are pushed**,
+    and leave the bypass list empty. Keep **Restrict deletions** and **Block
+    force pushes** enabled, and confirm **main protection** is **Active** and
+    targets `main`. [GitHub ruleset settings](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets)
+
 In **Settings → Environments**, create `staging` first and restrict its
 **Deployment branches and tags** to the branch `develop`. After proving
 staging, create `production` and restrict it to `main`. For automatic
@@ -24,8 +44,8 @@ Set these variables separately in each environment.
 | Variable | Value |
 |---|---|
 | `APP_URL` | `https://dev.comics.starbugstone.com` for staging and `https://comics.starbugstone.com` for production. Match the application's runtime `APP_URL`. |
-| `O2_REMOTE_PATH` | Absolute path to this environment's Git checkout, for example `/home/ACCOUNT/apps/staging/panel-page-flip`. |
-| `O2_BACKUP_COMMAND` | Absolute path to a server-owned executable that backs up this environment's database and uploads, for example `/home/ACCOUNT/bin/backup-comics-staging`. |
+| `O2_REMOTE_PATH` | Absolute path to this environment's Git checkout, for example `/home/STAGING_ACCOUNT/apps/staging/panel-page-flip`. |
+| `O2_BACKUP_COMMAND` | Absolute path to a server-owned executable that backs up this environment's database and uploads, for example `/home/STAGING_ACCOUNT/bin/backup-comics-staging`. |
 | `O2_WEB_USER` | Optional. Runtime owner. Defaults to `O2_SSH_USER`. |
 | `O2_WEB_GROUP` | Optional. Runtime group. Defaults to `O2_WEB_USER`. |
 
@@ -47,10 +67,10 @@ After creating each environment in Settings, the owner can set its values
 there or use `gh` from the repository. For example, for staging:
 
 ```bash
-# Replace ACCOUNT and file paths with values for this environment.
+# Replace STAGING_ACCOUNT and file paths with values for this environment.
 gh variable set APP_URL --env staging --body 'https://dev.comics.starbugstone.com'
-gh variable set O2_REMOTE_PATH --env staging --body '/home/ACCOUNT/apps/staging/panel-page-flip'
-gh variable set O2_BACKUP_COMMAND --env staging --body '/home/ACCOUNT/bin/backup-comics-staging'
+gh variable set O2_REMOTE_PATH --env staging --body '/home/STAGING_ACCOUNT/apps/staging/panel-page-flip'
+gh variable set O2_BACKUP_COMMAND --env staging --body '/home/STAGING_ACCOUNT/bin/backup-comics-staging'
 
 # gh prompts for each value. Use local files for multiline SSH material.
 for name in CPANEL_SERVER CPANEL_USERNAME CPANEL_API_TOKEN O2_SSH_HOST O2_SSH_USER \
@@ -68,10 +88,12 @@ server's runtime configuration.
 ## O2Switch setup
 
 1. Prepare separate Git checkouts on the corresponding branches. Each checkout
-   needs outbound access to GitHub and working PHP CLI, Composer, Git, `flock`
-   and the backup toolchain. Confirm that PHP CLI and web PHP use the same
-   application configuration. Point the domain's document root at the
-   checkout's `backend/public` and set up HTTPS.
+   needs outbound access to GitHub and working PHP CLI, Composer, Git, `flock`,
+   Bash and the backup toolchain. Confirm the deploy user's SSH login shell
+   interprets Bash quoting, including `$'…'`, when invoking a remote command.
+   Confirm that PHP CLI and web PHP use the same application configuration.
+   Point the domain's document root at the checkout's `backend/public` and
+   set up HTTPS.
 2. In each checkout, create `.panel-page-flip-environment` containing the single
    line `staging` or `production`, respectively. Keep the checkout's tracked
    source and `backend/public/.htaccess` clean. The deployed frontend
@@ -87,7 +109,7 @@ server's runtime configuration.
    ```bash
    #!/usr/bin/env bash
    set -euo pipefail
-   export BACKUP_ROOT=/home/ACCOUNT/backups/panel-page-flip-staging
+   export BACKUP_ROOT=/home/STAGING_ACCOUNT/backups/panel-page-flip-staging
    exec "${DEPLOY_BACKUP_HELPER:?Set the path to the current backup-comics.sh}"
    ```
 
@@ -97,10 +119,11 @@ server's runtime configuration.
    `scripts/server/backup-comics.sh` on the host. Verify a restore of the
    database and uploads together with the corresponding `APP_DATA_KEY`.
 5. Confirm that **Manage API Tokens** is available for your cPanel account.
-   Create the cPanel token and test that its `SshWhitelist/list` call succeeds
-   with cPanel 2FA enabled. If the tool is unavailable, confirm token access
-   with O2Switch before attempting the rollout. Review the SSH fingerprint
-   through a trusted channel and give the deploy identity access to its checkout.
+   On staging first, test whether `SshWhitelist/list` works with the API token
+   and cPanel 2FA enabled. The workflow sends the API token only. Confirm with
+   O2Switch if a separate one-time code is required or token creation is
+   unavailable before proceeding. Review the SSH fingerprint through a trusted
+   channel and give the deploy identity access to its checkout.
 
 ### Staging isolation and access
 
@@ -112,8 +135,8 @@ server's runtime configuration.
   `MAILER_DSN=null://null`. A reviewed test mail sink can be used with
   `STAGING_MAIL_SAFETY_CONFIRMED=1`.
 - Use cPanel **Directory Privacy** on the staging-only ancestor directory
-  (for example `/home/ACCOUNT/apps/staging`). Verify Apache applies the rules
-  down to `backend/public`. Keep the authentication directives in that
+  (for example `/home/STAGING_ACCOUNT/apps/staging`). Verify Apache applies the
+  rules down to `backend/public`. Keep the authentication directives in that
   ancestor's host-owned `.htaccess`. Deployment installs the repository's
   hardened `backend/public/.htaccess` on both environments.
 - In the same staging-only Apache configuration, set
@@ -147,13 +170,15 @@ head before contacting O2Switch. Each deployment branch has one running deploy
 at a time. GitHub may replace a pending job, and newer runs leave an active
 deploy running. The server also takes a per-checkout lock.
 
-The job temporarily whitelists the runner's IPv4 address. It refuses to claim a
-pre-existing exception. After confirming the add it records ownership and
-attempts both exact-IP removals even after a deploy or smoke failure. If cPanel
-loses the add response, the job reports the address and stops. Inspect that
-entry manually before removing anything. A forced cancellation or lost
-connection can also require manual cleanup of the recorded IP or the temporary
-deployment directory printed in the log.
+The job temporarily whitelists the runner's IPv4 address. It records cleanup
+intent after checking that port 22 has no rule for that IP and before requesting
+an exception. If cPanel fails to confirm the add, the script checks the list
+again and stops before SSH. The cleanup step attempts both directions for that
+exact IP and port even after a deploy or smoke failure. The deploy and smoke
+step has 35 minutes, with a separate 4-minute cleanup limit within the 50-minute
+job. Runner loss, forced termination or a cPanel cleanup error can require
+manual cleanup. Check both directions for the IP printed in the log and
+inspect the temporary deployment directory if one was created.
 
 The server verifies the identity marker, runtime configuration and branch tip,
 then runs the database and uploads backup before changing the live checkout.

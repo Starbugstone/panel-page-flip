@@ -42,6 +42,11 @@ real_date="$(command -v date)"
 real_rsync="$(command -v rsync)"
 real_php="$(command -v php)"
 real_lftp="$(command -v lftp)"
+dotenv_autoload="$repo_dir/backend/vendor/autoload.php"
+if [ ! -f "$dotenv_autoload" ]; then
+  printf 'Install the backend Composer dependencies before running these tests.\n' >&2
+  exit 2
+fi
 
 # --- harness ------------------------------------------------------------
 
@@ -1153,11 +1158,19 @@ assert_lacks "$events" 'ssh-args'
 end_case
 
 make_o2_release() {
+  release_environment="${1:-production}"
+  release_branch=main
+  if [ "$release_environment" = staging ]; then
+    release_branch=develop
+  fi
   laptop="$sandbox/laptop"
   upstream="$sandbox/upstream"
   server="$sandbox/server"
   artifact="$sandbox/artifact"
   backup="$sandbox/backup"
+  firewall_rules="$sandbox/firewall-rules"
+  firewall_marker="$sandbox/runner/o2-firewall-owned-ip"
+  : > "$firewall_rules"
   mkdir -p "$upstream/backend/public" "$artifact/assets" "$laptop" "$sandbox/runner"
   install_scripts "$upstream"
   install_scripts "$laptop"
@@ -1166,10 +1179,18 @@ printf 'legacy-backup-run\n' >> "$EVENTS"
 exit 99
 EOF
   cp "$scripts_dir"/{deploy-o2switch,o2-http-smoke,o2-firewall}.sh "$laptop/scripts/"
-  run git -C "$upstream" init -q --initial-branch=main
+  run git -C "$upstream" init -q --initial-branch="$release_branch"
   assert_succeeded
   cp "$scripts_dir/deploy/htaccess.dist" "$upstream/backend/public/.htaccess"
   printf 'old tracked placeholder\n' > "$upstream/backend/public/index.html"
+  cat > "$upstream/backend/.env" <<'EOF'
+APP_ENV=prod
+APP_DEBUG=0
+APP_URL=https://test.invalid
+ADSENSE_ENABLED=false
+GOOGLE_ANALYTICS_ENABLED=false
+MAILER_DSN=null://null
+EOF
   git -C "$upstream" add .
   git -C "$upstream" -c user.name=Fixture -c user.email=fixture@test.invalid commit -qm initial
   git clone -q -- "$upstream" "$server"
@@ -1181,8 +1202,13 @@ EOF
   git -C "$laptop" init -q
   git -C "$laptop" remote add origin "$upstream"
   mkdir -p "$server/backend/public/"{assets,uploads}
-  printf 'production\n' > "$server/.panel-page-flip-environment"
-  printf 'server-local fixture\n' > "$server/backend/.env.local"
+  printf '%s\n' "$release_environment" > "$server/.panel-page-flip-environment"
+  mkdir -p "$server/backend/vendor"
+  ln -s "$dotenv_autoload" "$server/backend/vendor/autoload.php"
+  {
+    printf 'DATABASE_URL=mysql://%s@%s/%s\n' fixture db.invalid fixture
+    printf 'STAGING_ISOLATION_CONFIRMED=1\n'
+  } > "$server/backend/.env.local"
   printf 'active frontend\n' > "$server/backend/public/index.html"
   printf 'reader still needs this\n' > "$server/backend/public/assets/old.js"
   printf 'upload\n' > "$server/backend/public/uploads/comic.cbz"
@@ -1198,12 +1224,11 @@ grep -qF 'active frontend' "$APP_DIR/backend/public/index.html" || exit 99
 export BACKUP_ROOT="$APP_DIR/../backup-store"
 exec "${DEPLOY_BACKUP_HELPER:?A validated backup helper is required}"
 EOF
-  write_stub php <<'EOF'
-if [[ "$*" == *validate-deploy-runtime.php* ]]; then
-    printf 'mysql://%s@%s/%s' fixture db.invalid fixture
-else
-    printf 'php %s\n' "$*" >> "$EVENTS"
+  write_stub php <<EOF
+if [[ "\$*" == *validate-deploy-runtime.php* ]]; then
+    exec env -i "$real_php" "\$@"
 fi
+printf 'php %s\n' "\$*" >> "\$EVENTS"
 EOF
   write_stub composer <<'EOF'
 printf 'composer-run\n' >> "$EVENTS"
@@ -1212,36 +1237,88 @@ EOF
 exit 0
 EOF
   write_stub curl <<'EOF'
+auth=anonymous
 while [ "$#" -gt 1 ]; do
     case "$1" in
         --output) body="$2"; shift ;;
         --dump-header) headers="$2"; shift ;;
+        --user)
+            [ "$2" = smoke:fixture ] || exit 92
+            auth=authenticated
+            shift
+            ;;
     esac
     shift
 done
-default_whitelist='{"status":1,"data":{"list":[]}}'
 case "$1" in
-    https://api.ipify.org) printf '192.0.2.42' ;;
-    */SshWhitelist/list) printf '%s' "${FAKE_WHITELIST:-$default_whitelist}" ;;
-    */SshWhitelist/add\?*)
+    https://api.ipify.org)
+        printf 'runner-ip-request\n' >> "$EVENTS"
+        printf '192.0.2.42'
+        ;;
+    */SshWhitelist/list)
+        printf 'firewall-list\n' >> "$EVENTS"
+        python3 -c '
+import json
+import sys
+entries = []
+for rule in sys.stdin:
+    address, port, direction = rule.split()
+    entries.append(dict(address=address, port=int(port), direction=direction))
+print(json.dumps(dict(status=1, data=dict(list=entries))))
+' < "$FAKE_FIREWALL_RULES"
+        ;;
+    */SshWhitelist/add\?address=192.0.2.42\&port=22)
         printf 'firewall-add\n' >> "$EVENTS"
-        printf '{"status":1}'
+        printf '192.0.2.42 22 in\n192.0.2.42 22 out\n' >> "$FAKE_FIREWALL_RULES"
+        case "${FAKE_FIREWALL_ADD:-}" in
+            unconfirmed) printf '{"status":0}' ;;
+            interrupted) exec sleep 60 ;;
+            *) printf '{"status":1}' ;;
+        esac
         ;;
-    */SshWhitelist/remove\?*)
-        printf 'firewall-%s\n' "${1##*=}" >> "$EVENTS"
-        printf '{"status":1}'
+    */SshWhitelist/remove\?address=192.0.2.42\&port=22\&direction=in|*/SshWhitelist/remove\?address=192.0.2.42\&port=22\&direction=out)
+        direction="${1##*=}"
+        printf 'firewall-%s\n' "$direction" >> "$EVENTS"
+        if [ "$direction" = "${FAKE_REMOVE_FAILS:-}" ] \
+            || ! grep -qxF "192.0.2.42 22 $direction" "$FAKE_FIREWALL_RULES"; then
+            printf '{"status":0}'
+        else
+            sed -i "/^192\\.0\\.2\\.42 22 $direction\$/d" "$FAKE_FIREWALL_RULES"
+            printf '{"status":1}'
+        fi
         ;;
-    https://test.invalid/)
-        printf '<script src="/assets/new.js"></script><div id="root"></div>\n' > "$body"
+    https://test.invalid/*)
+        path="${1#https://test.invalid}"
+        printf 'http-%s %s\n' "$auth" "$path" >> "$EVENTS"
         : > "$headers"
-        printf 200
-        ;;
-    https://test.invalid/assets/new.js)
-        printf 'Content-Type: application/javascript\r\n' > "$headers"
-        printf 200
-        ;;
-    https://test.invalid/api/public-config)
-        printf 'Content-Type: application/json\r\n' > "$headers"
+        : > "$body"
+        if [ "$DEPLOY_ENVIRONMENT" = staging ] && [ "$auth" = anonymous ] \
+            && [ "$path" != "${FAKE_PUBLIC_PATH:-}" ]; then
+            printf 401
+            exit 0
+        fi
+        case "$path" in
+            /)
+                asset=new.js
+                if [ "$DEPLOY_ENVIRONMENT" = staging ] && grep -q 'active frontend' "$FAKE_SERVER_INDEX"; then
+                    asset=old.js
+                fi
+                printf '<script src="/assets/%s"></script>\n' "$asset" > "$body"
+                if [ -z "${FAKE_NO_NOINDEX:-}" ]; then
+                    printf 'X-Robots-Tag: noindex, nofollow, noarchive\r\n' > "$headers"
+                fi
+                ;;
+            /robots.txt)
+                printf 'User-agent: *\n%s\n' "${FAKE_ROBOTS_RULE:-Disallow: /}" > "$body"
+                ;;
+            /assets/old.js|/assets/new.js)
+                printf 'Content-Type: application/javascript\r\n' > "$headers"
+                ;;
+            /api/config|/api/public-config)
+                printf 'Content-Type: application/json\r\n' > "$headers"
+                ;;
+            *) exit 92 ;;
+        esac
         printf 200
         ;;
     *) exit 92 ;;
@@ -1250,21 +1327,194 @@ EOF
 }
 
 run_o2_release() {
-  run env GIT_ALLOW_PROTOCOL=file RUNNER_TEMP="$sandbox/runner" DEPLOY_ENVIRONMENT=production \
-    DEPLOY_BRANCH=main DEPLOY_SHA="$validated_sha" APP_URL=https://test.invalid PREBUILT_FRONTEND_DIR="$artifact" \
+  run env GIT_ALLOW_PROTOCOL=file RUNNER_TEMP="$sandbox/runner" DEPLOY_ENVIRONMENT="$release_environment" \
+    DEPLOY_BRANCH="$release_branch" DEPLOY_SHA="$validated_sha" APP_URL=https://test.invalid PREBUILT_FRONTEND_DIR="$artifact" \
     O2_REMOTE_PATH="$server" O2_BACKUP_COMMAND="$backup" O2_WEB_USER="$(id -un)" O2_WEB_GROUP="$(id -gn)" \
     CPANEL_SERVER=cpanel.invalid CPANEL_USERNAME=deploy CPANEL_API_TOKEN=fixture O2_SSH_HOST=test.invalid \
     O2_SSH_USER=deploy O2_SSH_PRIVATE_KEY=fixture O2_SSH_KNOWN_HOSTS=fixture \
+    STAGING_BASIC_AUTH_USERNAME=smoke STAGING_BASIC_AUTH_PASSWORD=fixture \
+    FAKE_FIREWALL_RULES="$firewall_rules" FAKE_SERVER_INDEX="$server/backend/public/index.html" \
     "$@" "$laptop/scripts/deploy-o2switch.sh"
 }
 
-begin_case 'unconfirmed firewall ownership never starts SSH or removes an operator exception'
+run_firewall() {
+  run env CPANEL_SERVER=cpanel.invalid CPANEL_USERNAME=deploy CPANEL_API_TOKEN=fixture \
+    FAKE_FIREWALL_RULES="$firewall_rules" "$@"
+}
+
+cleanup_firewall() {
+  # Match the workflow guard, including the case where add was never attempted.
+  if [ -f "$firewall_marker" ]; then
+    run_firewall "$@" "$laptop/scripts/o2-firewall.sh" cleanup "$firewall_marker"
+  else
+    last_exit=0
+    last_output=
+  fi
+}
+
+begin_case 'firewall cleanup leaves a pre-existing runner SSH exception alone'
 make_o2_release
-run_o2_release FAKE_WHITELIST='{"status":1,"data":{"list":[{"port":22,"address":"192.0.2.42"}]}}'
+printf '192.0.2.42 22 in\n192.0.2.42 22 out\n' > "$firewall_rules"
+run_o2_release
 assert_refused 'is already whitelisted'
 assert_lacks "$events" 'firewall-add'
 assert_lacks "$events" 'ssh-args'
-assert_absent "$sandbox/runner/o2-firewall-owned-ip"
+cleanup_firewall
+assert_succeeded
+assert_lacks "$events" 'firewall-in'
+assert_lacks "$events" 'firewall-out'
+assert_contains "$firewall_rules" '192.0.2.42 22 in'
+assert_contains "$firewall_rules" '192.0.2.42 22 out'
+assert_absent "$firewall_marker"
+end_case
+
+begin_case 'firewall cleanup removes both directions after cPanel records an unconfirmed add'
+make_o2_release
+printf '192.0.2.43 22 in\n192.0.2.42 8888 out\n' > "$firewall_rules"
+run_o2_release FAKE_FIREWALL_ADD=unconfirmed
+[ "$last_exit" -ne 0 ] || fail 'An unconfirmed firewall add must stop the deploy.'
+assert_lacks "$events" 'ssh-args'
+assert_order "$events" 'firewall-add' 'firewall-list'
+assert_contains "$firewall_rules" '192.0.2.42 22 in'
+assert_contains "$firewall_rules" '192.0.2.42 22 out'
+cleanup_firewall
+assert_succeeded
+assert_lacks "$firewall_rules" '192.0.2.42 22 '
+assert_contains "$firewall_rules" '192.0.2.43 22 in'
+assert_contains "$firewall_rules" '192.0.2.42 8888 out'
+assert_absent "$firewall_marker"
+end_case
+
+begin_case 'firewall cleanup removes both directions when add is interrupted before a response'
+make_o2_release
+run_firewall FAKE_FIREWALL_ADD=interrupted timeout 2 "$laptop/scripts/o2-firewall.sh" add 192.0.2.42 "$firewall_marker"
+[ "$last_exit" -eq 124 ] || fail "Expected an interrupted add, got exit $last_exit. Output: $last_output"
+assert_contains "$firewall_rules" '192.0.2.42 22 in'
+assert_contains "$firewall_rules" '192.0.2.42 22 out'
+cleanup_firewall
+assert_succeeded
+assert_lacks "$firewall_rules" '192.0.2.42 22 '
+assert_absent "$firewall_marker"
+end_case
+
+begin_case 'firewall cleanup tries both directions and keeps the marker if removal fails'
+make_o2_release
+run_firewall "$laptop/scripts/o2-firewall.sh" add 192.0.2.42 "$firewall_marker"
+assert_succeeded
+cleanup_firewall FAKE_REMOVE_FAILS=in
+assert_refused 'Cleanup failed'
+assert_order "$events" 'firewall-in' 'firewall-out'
+assert_contains "$firewall_rules" '192.0.2.42 22 in'
+assert_lacks "$firewall_rules" '192.0.2.42 22 out'
+assert_exists "$firewall_marker"
+cleanup_firewall
+assert_succeeded
+assert_lacks "$firewall_rules" '192.0.2.42 22 '
+assert_absent "$firewall_marker"
+end_case
+
+assert_no_o2_access() {
+  assert_lacks "$events" 'runner-ip-request'
+  assert_lacks "$events" 'firewall-list'
+  assert_lacks "$events" 'ssh-args'
+  assert_absent "$firewall_marker"
+}
+
+begin_case 'O2Switch refuses an artifact with a mismatched SHA before accessing the firewall'
+make_o2_release
+printf 'commit=%040d\napp_url=https://test.invalid\n' 0 > "$artifact/deployment-commit.txt"
+run_o2_release
+assert_refused 'Frontend artifact does not match the deployed SHA'
+assert_no_o2_access
+end_case
+
+begin_case 'O2Switch skips a superseded CI revision before accessing the firewall'
+make_o2_release
+git -C "$upstream" -c user.name=Fixture -c user.email=fixture@test.invalid commit -qm next --allow-empty
+run_o2_release
+assert_refused 'This workflow SHA was superseded'
+assert_no_o2_access
+end_case
+
+begin_case 'O2Switch refuses a mismatched checkout identity before starting the backup'
+make_o2_release
+printf 'staging\n' > "$server/.panel-page-flip-environment"
+run_o2_release
+assert_refused 'Checkout identity marker does not match'
+assert_lacks "$events" 'backup-head='
+assert_lacks "$events" 'composer-run'
+end_case
+
+begin_case 'O2Switch refuses tracked local source changes before starting the backup'
+make_o2_release
+printf 'Edit to deployed Apache rules\n' >> "$server/backend/public/.htaccess"
+run_o2_release
+assert_refused 'Deployment checkout has local source changes'
+assert_lacks "$events" 'backup-head='
+assert_lacks "$events" 'composer-run'
+assert_contains "$server/backend/public/.htaccess" 'Edit to deployed Apache rules'
+end_case
+
+begin_case 'staging preflight refuses an anonymously accessible live asset'
+make_o2_release staging
+run_o2_release FAKE_PUBLIC_PATH=/assets/old.js
+assert_refused '/assets/old.js returned HTTP 200, expected 401'
+assert_no_o2_access
+end_case
+
+begin_case 'staging preflight refuses a missing noindex header'
+make_o2_release staging
+run_o2_release FAKE_NO_NOINDEX=1
+assert_refused 'Staging frontend response must send X-Robots-Tag: noindex'
+assert_no_o2_access
+end_case
+
+begin_case 'staging preflight refuses robots.txt that allows crawling'
+make_o2_release staging
+run_o2_release FAKE_ROBOTS_RULE='Allow: /'
+assert_refused 'Staging robots.txt must disallow all paths'
+assert_no_o2_access
+end_case
+
+begin_case 'staging checks private access before and after deployment and writes restrictive robots.txt'
+make_o2_release staging
+run_o2_release
+assert_succeeded
+assert_order "$events" 'http-anonymous /assets/old.js' 'firewall-add'
+assert_order "$events" 'http-authenticated /assets/old.js' 'firewall-add'
+assert_order "$events" 'composer-run' 'http-anonymous /assets/new.js'
+assert_order "$events" 'composer-run' 'http-authenticated /assets/new.js'
+cmp -s "$server/backend/public/robots.txt" <(printf 'User-agent: *\nDisallow: /\n') \
+  || fail 'The live staging robots.txt does not disallow crawling.'
+cleanup_firewall
+assert_succeeded
+end_case
+
+run_staging_runtime() {
+  run env -i "$@" "$real_php" "$scripts_dir/server/validate-deploy-runtime.php" "$server" staging https://test.invalid
+}
+
+begin_case 'Symfony validates staging using the tracked AdSense setting and local database URL'
+make_o2_release staging
+run_staging_runtime
+assert_succeeded
+[ "$last_output" = "mysql://fixture@db.invalid/fixture" ] || fail "Unexpected database URL: $last_output"
+run_staging_runtime ADSENSE_ENABLED=true
+assert_refused 'Staging needs reviewed isolation, safe mail, and disabled AdSense and Analytics'
+end_case
+
+begin_case 'Symfony refuses staging with APP_DEBUG enabled'
+make_o2_release staging
+run_staging_runtime APP_DEBUG=1
+assert_refused 'Server runtime must set APP_ENV=prod, APP_DEBUG=0 and the selected APP_URL'
+end_case
+
+begin_case 'Symfony reports the real environment database URL in preference to the local file'
+make_o2_release staging
+effective_url="$(printf 'mysql://%s@%s/%s' runtime db.invalid effective)"
+run_staging_runtime DATABASE_URL="$effective_url"
+assert_succeeded
+[ "$last_output" = "$effective_url" ] || fail "Expected the effective database URL, got: $last_output"
 end_case
 
 begin_case 'O2Switch backup failure leaves Git HEAD, public files and uploads intact'
@@ -1301,8 +1551,7 @@ assert_exists "$server/backend/public/uploads/comic.cbz"
 assert_absent "$server/backend/public/error.php"
 assert_absent "$server/backend/public/deployment-commit.txt"
 [ "$(count_matching "$sandbox" '.panel-page-flip-deploy.*')" -eq 0 ] || fail 'Temporary release directory leaked.'
-run env CPANEL_SERVER=cpanel.invalid CPANEL_USERNAME=deploy CPANEL_API_TOKEN=fixture \
-    "$laptop/scripts/o2-firewall.sh" cleanup "$sandbox/runner/o2-firewall-owned-ip"
+cleanup_firewall
 assert_succeeded
 assert_contains "$events" 'firewall-in'
 assert_contains "$events" 'firewall-out'
