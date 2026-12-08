@@ -8,8 +8,7 @@
 #      the files that belong to it
 #
 # Exits non-zero if either step fails, and publishes neither unless both worked.
-# Point SSH_BACKUP_COMMAND at this script (or a symlink under
-# /usr/local/bin/backup-comics).
+# For standalone installations using the default public/uploads layout.
 #
 # Usage on the server:
 #   APP_DIR=/var/www/comics ./scripts/server/backup-comics.sh

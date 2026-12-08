@@ -221,6 +221,37 @@ jobs:
         if: failure()
         run: docker compose logs
 
+  validate-o2switch-deployment:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up PHP
+        uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
+        with:
+          php-version: "8.2"
+          extensions: xml, zip, sodium
+          tools: composer:v2
+          coverage: none
+
+      - name: Install deployment test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes rsync shellcheck
+          composer install --working-dir=backend --no-dev --no-plugins --no-scripts --no-interaction --no-progress
+
+      - name: Check deployment hooks and run offline controller tests
+        run: |
+          shellcheck scripts/o2switch/*.sh tests/o2switch/*.sh
+          find scripts/o2switch tests/o2switch -name '*.php' -print0 | xargs -0 -n 1 php -l
+          php tests/o2switch/deploy-test.php
+          php tests/o2switch/health-test.php
+          php tests/o2switch/branch-routing-test.php
+          bash tests/o2switch/install-targets-test.sh
+          bash tests/o2switch/hooks-test.sh
+
   validate-windows-conversion-tool:
     runs-on: windows-latest
 
@@ -232,5 +263,4 @@ jobs:
         shell: powershell
         run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/comic-conversion/tests/Test-ConvertCbrToCbz.ps1
 
-# Production is deliberately not deployed from this workflow. Frontend and
-# backend changes must ship together through the backup-gated release scripts.
+# The O2Switch host polls the complete push workflow result before building a release.
