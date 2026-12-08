@@ -9,6 +9,17 @@ import fs from 'node:fs';
  */
 
 const BASE = process.env.APP_BASE || 'http://nginx';
+// Fixture logins come from var/verify/accounts.env, which up.sh writes and
+// drive.sh loads. A literal password in a committed file is what secret
+// scanners exist to catch, and they are right to catch it.
+const USER_EMAIL = process.env.PPF_USER_EMAIL;
+const USER_PASSWORD = process.env.PPF_USER_PASSWORD;
+const ADMIN_EMAIL = process.env.PPF_ADMIN_EMAIL;
+const ADMIN_PASSWORD = process.env.PPF_ADMIN_PASSWORD;
+if (!USER_PASSWORD || !ADMIN_PASSWORD) {
+  console.error('Fixture credentials are not set. Run up.sh, then run this through drive.sh.');
+  process.exit(2);
+}
 const SHOTS = '/out';
 const RUN = Date.now().toString(36).slice(-5);
 const errors = [];
@@ -94,7 +105,7 @@ const openEditDialog = async (title) => {
 try {
   // ---------- ComicInfo.xml is read at import ----------
   step('1. A comic that describes itself');
-  await login('navtest@example.com', 'NavTest123!');
+  await login(USER_EMAIL, USER_PASSWORD);
   const taggedId = await upload('/fixtures/Navigator Tagged 007 (1997).cbz', `Tagged ${RUN}`);
   if (!taggedId) throw new Error('tagged comic did not import');
   ok(`imported as comic ${taggedId}`);
@@ -207,7 +218,7 @@ try {
   const logout = page.getByRole('button', { name: /logout/i }).or(page.getByRole('link', { name: /logout/i }));
   if (await logout.count()) { await logout.first().click().catch(() => {}); await page.waitForTimeout(1200); }
   await ctx.clearCookies();
-  await login('navadmin@example.com', 'NavAdmin123!');
+  await login(ADMIN_EMAIL, ADMIN_PASSWORD);
 
   await page.goto(`${BASE}/admin`, { waitUntil: 'domcontentloaded' });
   await page.waitForTimeout(1200);

@@ -661,7 +661,7 @@ its **detail** mapping — `person_credits`, `character_credits`, `team_credits`
 Given Metron's list turned out to differ from its documentation in exactly this
 way, **assume Comic Vine's does too until someone runs one real search.** The
 probe used for Metron is worth repeating:
-`.claude/skills/browser-test` has the stack, and a short script against
+`.claude/skills/verify-panel-page-flip` has the stack, and a short script against
 `/api/search/?resources=issue` will settle it.
 
 The credential path *is* verified — a real key was tested through Admin →

@@ -85,7 +85,7 @@ jobs:
 
       - name: Check shell scripts
         working-directory: .
-        run: shellcheck scripts/*.sh scripts/server/*.sh scripts/comic-conversion/*.sh scripts/comic-conversion/tests/*.sh scripts/tests/*.sh
+        run: shellcheck scripts/*.sh scripts/server/*.sh scripts/comic-conversion/*.sh scripts/comic-conversion/tests/*.sh scripts/tests/*.sh .claude/skills/verify-panel-page-flip/scripts/*.sh
 
       - name: Test Unix conversion tool
         working-directory: .
