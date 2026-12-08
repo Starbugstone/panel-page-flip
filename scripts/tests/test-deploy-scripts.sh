@@ -132,21 +132,6 @@ write_script() {
 write_stub() { write_script "$stubs/$1"; }
 
 install_stubs() {
-  # Runs the "remote" command here. rsync starts its far side the same way, which
-  # is what lets the real rsync exercise the real rules with no network.
-  write_stub ssh <<'EOF'
-printf 'ssh-args %s\n' "$*" >> "$EVENTS"
-while [ "$#" -gt 0 ]; do
-  case "$1" in
-    -p|-o|-i|-l) shift 2 ;;
-    -*) shift ;;
-    *) break ;;
-  esac
-done
-shift
-exec bash -c "$*"
-EOF
-
   write_stub rsync <<EOF
 printf 'rsync-run\n' >> "\$EVENTS"
 exec "$real_rsync" "\$@"
@@ -194,7 +179,7 @@ EOF
 # Copies only what is named, so scripts/.env.deploy never enters a sandbox.
 install_scripts() {
   mkdir -p "$1/scripts"
-  cp "$scripts_dir"/deploy-ssh.sh "$scripts_dir"/deploy-ftp.sh "$scripts_dir"/deploy.sh \
+  cp "$scripts_dir"/deploy-ftp.sh "$scripts_dir"/deploy.sh \
     "$scripts_dir"/post-deploy.sh "$scripts_dir"/build-release.sh "$scripts_dir"/asset-retention.sh \
     "$1/scripts/"
   cp -R "$scripts_dir/server" "$scripts_dir/deploy" "$1/scripts/"
@@ -226,40 +211,10 @@ write_deploy_env() {
   local file="$1/scripts/.env.deploy"
   shift
   {
-    printf 'SSH_HOST=test.invalid\nSSH_USER=deploy\nSSH_PORT=2222\n'
-    printf 'SSH_KEY=/keys/deploy\n'
-    printf 'SSH_REMOTE_PATH=%q\n' "$server"
-    printf 'SSH_WEB_USER=%q\n' "$(id -un)"
-    printf 'SSH_WEB_GROUP=%q\n' "$(id -gn)"
-    printf 'SSH_BACKUP_COMMAND=%q\n' "printf 'backup-run\n' >> $events"
     printf 'PUBLIC_URL=https://test.invalid\nPOST_DEPLOY_TOKEN=token\n'
     printf 'FTP_HOST=test.invalid\nFTP_USER=u\nFTP_PASSWORD=p\nFTP_REMOTE_ROOT=/site\n'
     printf '%s\n' "$@"
   } > "$file"
-}
-
-make_server() {
-  server="$sandbox/server"
-  mkdir -p "$server/scripts/server" "$server/.git" "$server/frontend" \
-    "$server/backend/var/quarantine/comics/1" "$server/backend/var/sessions" \
-    "$server/backend/var/page-cache" "$server/backend/public/uploads/comics/1" \
-    "$server/backend/public/.well-known/acme-challenge" "$server/backend/public/assets" \
-    "$server/backend/src" "$server/backend/vendor/old"
-  printf 'helper\n' > "$server/scripts/server/backup-comics.sh"
-  printf 'ref\n' > "$server/.git/HEAD"
-  printf '{}\n' > "$server/frontend/package.json"
-  printf 'original\n' > "$server/backend/var/quarantine/comics/1/original.cbz"
-  printf 'session\n' > "$server/backend/var/sessions/sess_1"
-  printf 'page\n' > "$server/backend/var/page-cache/page.webp"
-  printf 'comic\n' > "$server/backend/public/uploads/comics/1/a.cbz"
-  printf 'token\n' > "$server/backend/public/.well-known/acme-challenge/token"
-  printf 'APP_SECRET=live\n' > "$server/backend/.env.local"
-  printf '<?php return [];\n' > "$server/backend/.env.local.php"
-  printf '<?php // stale\n' > "$server/backend/src/Removed.php"
-  printf '<?php // stale\n' > "$server/backend/vendor/old/Removed.php"
-  printf '<?php phpinfo();\n' > "$server/backend/public/error.php"
-  printf 'old development rules\n' > "$server/backend/public/.htaccess"
-  printf 'old chunk\n' > "$server/backend/public/assets/Page-old.js"
 }
 
 make_release() {
@@ -276,17 +231,8 @@ make_release() {
   cp "$scripts_dir/deploy/htaccess.dist" "$release/public/.htaccess"
 }
 
-make_rsync_deploy() {
-  laptop="$sandbox/laptop"
-  make_server
-  install_scripts "$laptop"
-  make_release "$laptop"
-  write_deploy_env "$laptop" "$@"
-}
-
 make_ftp_deploy() {
   laptop="$sandbox/laptop"
-  server="$sandbox/unused"
   install_scripts "$laptop"
   make_release "$laptop"
   write_deploy_env "$laptop" "$@"
@@ -304,25 +250,6 @@ EOF
 run_ftp() {
   run env FAKE_FTP_RELEASE="$laptop/release" FAKE_FTP_LEDGER="$sandbox/ftp-ledger" \
     FAKE_FTP_PRESENT="$sandbox/ftp-present" "$laptop/scripts/deploy-ftp.sh" "$@"
-}
-
-# Stands in for a server-side checkout whose frontend builds into dist/.
-make_git_server() {
-  make_server
-  install_scripts "$server"
-  mkdir -p "$server/frontend"
-  write_stub npm <<'EOF'
-if [ "$1 ${2:-}" = 'run build' ]; then
-  mkdir -p dist/assets
-  printf 'new chunk\n' > dist/assets/Page-new.js
-  printf '<html>new</html>\n' > dist/index.html
-fi
-EOF
-}
-
-run_server_deploy() {
-  run env APP_DIR="$server" WEB_USER="$(id -un)" WEB_GROUP="$(id -gn)" APP_URL=https://test.invalid \
-    SKIP_COMPOSER=1 BACKUP_COMMAND=true "$@" "$server/scripts/server/server-deploy.sh"
 }
 
 printf 'Testing the delivery scripts in %s\n\n' "$scripts_dir"
@@ -541,7 +468,7 @@ assert_succeeded
 assert_contains "$events" '-h compiled.invalid -P 3308 -u carol compiled_db'
 assert_contains "$events" 'pwd=c0mpiled!'
 assert_lacks "$events" 'args=--single-transaction --routines --triggers -p'
-if grep -E '(php|mysqldump) args=' "$events" | sed 's/ pwd=.*//' | grep -qF 'c0mpiled'; then
+if grep -E '(php|mysqldump) args=' "$events" | sed 's/ pwd=.*//' | grep -F 'c0mpiled' >/dev/null; then
   fail "The password reached a process argument: $(cat "$events")"
 fi
 end_case
@@ -593,105 +520,6 @@ run_backup 2026-01-01_000000
 assert_refused 'No DATABASE_URL'
 end_case
 
-# --- cases: deploy-ssh.sh --rsync ---------------------------------------
-
-begin_case 'rsync deploy updates the code and preserves everything the server owns'
-make_rsync_deploy
-run "$laptop/scripts/deploy-ssh.sh" --rsync
-assert_succeeded
-assert_exists "$server/backend/src/Kernel.php"
-assert_exists "$server/backend/vendor/autoload.php"
-# Mirrored paths really are mirrored.
-assert_absent "$server/backend/src/Removed.php"
-assert_absent "$server/backend/vendor/old/Removed.php"
-# Runtime state and helpers.
-assert_exists "$server/scripts/server/backup-comics.sh"
-assert_exists "$server/.git/HEAD"
-assert_exists "$server/frontend/package.json"
-assert_exists "$server/backend/var/quarantine/comics/1/original.cbz"
-assert_exists "$server/backend/var/sessions/sess_1"
-assert_exists "$server/backend/var/page-cache/page.webp"
-assert_exists "$server/backend/public/uploads/comics/1/a.cbz"
-assert_exists "$server/backend/public/.well-known/acme-challenge/token"
-assert_contains "$server/backend/.env.local" 'APP_SECRET=live'
-assert_exists "$server/backend/.env.local.php"
-end_case
-
-begin_case 'rsync deploy backs up first, and a failed backup uploads nothing'
-make_rsync_deploy
-run "$laptop/scripts/deploy-ssh.sh" --rsync
-assert_succeeded
-assert_order "$events" 'backup-run' 'rsync-run'
-make_rsync_deploy "SSH_BACKUP_COMMAND=false"
-: > "$events"
-rm -f "$server/backend/src/Kernel.php"
-run "$laptop/scripts/deploy-ssh.sh" --rsync
-[ "$last_exit" -ne 0 ] || fail 'A failed backup did not stop the deploy.'
-assert_absent "$server/backend/src/Kernel.php"
-assert_lacks "$events" 'rsync-run'
-end_case
-
-begin_case 'rsync deploy applies the production public-file policy'
-make_rsync_deploy
-run "$laptop/scripts/deploy-ssh.sh" --rsync
-assert_succeeded
-assert_absent "$server/backend/public/error.php"
-cmp -s "$scripts_dir/deploy/htaccess.dist" "$server/backend/public/.htaccess" || fail 'The production .htaccess was not installed.'
-end_case
-
-begin_case 'a frontend-only release cannot delete the live code'
-make_rsync_deploy
-rm -rf "$laptop/release/backend/src" "$laptop/release/backend/vendor" "$laptop/release/backend/config" \
-  "$laptop/release/backend/bin"
-run "$laptop/scripts/deploy-ssh.sh" --rsync
-assert_succeeded
-assert_exists "$server/backend/src/Removed.php"
-assert_exists "$server/backend/vendor/old/Removed.php"
-end_case
-
-begin_case 'rsync deploy runs console commands in backend/ and creates the var folders'
-make_rsync_deploy
-rm -rf "$server/backend/var/cache" "$server/backend/var/log"
-run "$laptop/scripts/deploy-ssh.sh" --rsync
-assert_succeeded
-assert_contains "$events" "php cwd=$server/backend args=bin/console doctrine:migrations:migrate"
-assert_exists "$server/backend/var/cache"
-assert_exists "$server/backend/var/log"
-end_case
-
-# --- cases: retaining hashed assets -------------------------------------
-
-begin_case 'rsync deploy keeps previous chunks at their URLs, then removes them after the period'
-make_rsync_deploy
-run "$laptop/scripts/deploy-ssh.sh" --rsync
-assert_succeeded
-assert_exists "$server/backend/public/assets/Page-new.js"
-assert_exists "$server/backend/public/assets/Page-old.js"
-assert_contains "$server/backend/var/asset-retention.tsv" 'Page-old.js'
-assert_lacks "$server/backend/var/asset-retention.tsv" 'Page-new.js'
-# The clock starts when a chunk stops being live, and is not reset by later deploys.
-started="$(cut -d' ' -f1 "$server/backend/var/asset-retention.tsv")"
-sed -i "s/^$started /$((started - 100)) /" "$server/backend/var/asset-retention.tsv"
-run "$laptop/scripts/deploy-ssh.sh" --rsync
-assert_succeeded
-assert_contains "$server/backend/var/asset-retention.tsv" "$((started - 100)) Page-old.js"
-printf '%s Page-old.js\n' "$(($(date +%s) - 15 * 86400))" > "$server/backend/var/asset-retention.tsv"
-run "$laptop/scripts/deploy-ssh.sh" --rsync
-assert_succeeded
-assert_absent "$server/backend/public/assets/Page-old.js"
-assert_exists "$server/backend/public/assets/Page-new.js"
-assert_lacks "$server/backend/var/asset-retention.tsv" 'Page-old.js'
-end_case
-
-begin_case 'a release with no built frontend leaves the live assets alone'
-make_rsync_deploy
-printf '%s Page-old.js\n' "$(($(date +%s) - 400 * 86400))" > "$server/backend/var/asset-retention.tsv"
-rm -f "$laptop/release/backend/public/index.html"
-run "$laptop/scripts/deploy-ssh.sh" --rsync
-assert_succeeded
-assert_exists "$server/backend/public/assets/Page-old.js"
-end_case
-
 begin_case 'a chunk that a rollback makes live again stops ageing'
 live="$sandbox/live"
 present="$sandbox/present"
@@ -724,69 +552,10 @@ assert_refused 'lists no assets'
 assert_absent "$sandbox/expired"
 end_case
 
-# --- cases: server-deploy.sh --------------------------------------------
-
-begin_case 'server deploy keeps previous chunks at their URLs and installs the new build'
-make_git_server
-mkdir -p "$server/backend/public/assets.previous"
-run_server_deploy
-assert_succeeded
-assert_exists "$server/backend/public/assets/Page-old.js"
-assert_exists "$server/backend/public/assets/Page-new.js"
-assert_contains "$server/backend/public/index.html" 'new'
-assert_contains "$server/backend/var/asset-retention.tsv" 'Page-old.js'
-assert_absent "$server/backend/public/assets.previous"
-end_case
-
-begin_case 'server deploy removes a chunk once its retention period is over'
-make_git_server
-printf '%s Page-old.js\n' "$(($(date +%s) - 15 * 86400))" > "$server/backend/var/asset-retention.tsv"
-run_server_deploy
-assert_succeeded
-assert_absent "$server/backend/public/assets/Page-old.js"
-assert_exists "$server/backend/public/assets/Page-new.js"
-end_case
-
-begin_case 'server deploy applies the public-file policy even when the frontend is skipped'
-make_git_server
-run_server_deploy SKIP_FRONTEND=1
-assert_succeeded
-assert_absent "$server/backend/public/error.php"
-cmp -s "$scripts_dir/deploy/htaccess.dist" "$server/backend/public/.htaccess" || fail 'The production .htaccess was not installed.'
-end_case
-
-begin_case 'server deploy replaces a symlinked .htaccess from the old manual instructions'
-make_git_server
-rm -f "$server/backend/public/.htaccess"
-ln -s "$server/scripts/deploy/htaccess.dist" "$server/backend/public/.htaccess"
-run_server_deploy SKIP_FRONTEND=1
-assert_succeeded
-[ ! -L "$server/backend/public/.htaccess" ] || fail 'The .htaccess is still a symlink.'
-cmp -s "$scripts_dir/deploy/htaccess.dist" "$server/backend/public/.htaccess" || fail 'The production .htaccess was not installed.'
-end_case
-
-begin_case 'git deploy clears a local .htaccess before pulling, and passes the retention period'
-make_git_server
-laptop="$sandbox/laptop"
-install_scripts "$laptop"
-write_deploy_env "$laptop" 'ASSET_RETENTION_DAYS=3' "SSH_WEB_USER=$(id -un)"
-write_stub git <<'EOF'
-printf 'git %s\n' "$*" >> "$EVENTS"
-EOF
-write_script "$server/scripts/server/server-deploy.sh" <<'EOF'
-printf 'retention=%s\n' "$ASSET_RETENTION_DAYS" >> "$EVENTS"
-EOF
-run "$laptop/scripts/deploy-ssh.sh"
-assert_succeeded
-assert_order "$events" 'git checkout -- backend/public/.htaccess' 'git pull --ff-only'
-assert_contains "$events" 'retention=3'
-end_case
-
 # --- cases: deploy-ftp.sh and the backup gate ---------------------------
 
 begin_case 'deploy.sh checks the backup confirmation before building or uploading'
 laptop="$sandbox/laptop"
-server="$sandbox/unused"
 install_scripts "$laptop"
 replace_steps_with_recorders
 write_deploy_env "$laptop" 'BACKUP_CONFIRMED=0'
@@ -802,7 +571,6 @@ end_case
 
 begin_case 'deploy.sh reads the confirmation the way post-deploy.sh does'
 laptop="$sandbox/laptop"
-server="$sandbox/unused"
 install_scripts "$laptop"
 replace_steps_with_recorders
 write_deploy_env "$laptop" 'BACKUP_CONFIRMED=0'
@@ -841,7 +609,7 @@ assert_order "$docker_log" 'public/assets/ /site/backend/public/assets/' '--excl
 assert_contains "$docker_log" 'set cmd:fail-exit yes'
 assert_contains "$docker_log" '--exclude-glob var/quarantine/'
 assert_contains "$docker_log" '--exclude-glob var/asset-retention.tsv'
-if grep -F 'public/assets/ /site/backend/public/assets/' "$docker_log" | grep -qF -- '--delete'; then
+if grep -F 'public/assets/ /site/backend/public/assets/' "$docker_log" | grep -F -- '--delete' >/dev/null; then
   fail 'The asset upload mirrors with --delete.'
 fi
 end_case
@@ -858,8 +626,11 @@ end_case
 for ftp_scope in all frontend backend; do
   begin_case "FTP $ftp_scope deletion preserves originals and staged chunks"
   make_ftp_deploy 'BACKUP_CONFIRMED=1'
-  make_server
-  mkdir -p "$server/backend/var/upload-staging/1/upload-a"
+  server="$sandbox/server"
+  mkdir -p "$server/backend/var/upload-staging/1/upload-a" "$server/backend/public/uploads/comics/1" \
+    "$server/backend/var/quarantine/comics/1" "$server/backend/public/assets"
+  printf 'original\n' > "$server/backend/public/uploads/comics/1/a.cbz"
+  printf 'quarantined\n' > "$server/backend/var/quarantine/comics/1/original.cbz"
   printf 'partial upload\n' > "$server/backend/var/upload-staging/1/upload-a/chunk_0"
   printf 'obsolete\n' > "$server/backend/public/obsolete.html"
   printf 'FTP_REMOTE_ROOT=%q\n' "$server" >> "$laptop/scripts/.env.deploy"
@@ -938,36 +709,6 @@ run env FAKE_DOCKER_EXIT=1 FAKE_FTP_RELEASE="$laptop/release" "$laptop/scripts/d
 assert_refused 'lftp mirror failed'
 end_case
 
-# --- cases: post-deploy.sh ----------------------------------------------
-
-begin_case 'post-deploy over SSH runs in backend/ with the documented SSH_REMOTE_PATH'
-make_rsync_deploy 'BACKUP_CONFIRMED=1'
-run "$laptop/scripts/post-deploy.sh" --ssh --action health --action migrate --action cache-clear
-assert_succeeded
-assert_contains "$events" "php cwd=$server/backend args=-r echo PHP_VERSION;"
-assert_contains "$events" "php cwd=$server/backend args=bin/console doctrine:migrations:migrate"
-assert_contains "$events" "php cwd=$server/backend args=bin/console cache:clear --env=prod"
-assert_contains "$events" 'ssh-args -p 2222 -i /keys/deploy deploy@test.invalid'
-end_case
-
-begin_case 'post-deploy over SSH handles a trailing slash and a path with a space'
-make_rsync_deploy
-mkdir -p "$sandbox/with space/comics/backend"
-printf 'SSH_REMOTE_PATH=%q\n' "$sandbox/with space/comics/" >> "$laptop/scripts/.env.deploy"
-run "$laptop/scripts/post-deploy.sh" --ssh --action health
-assert_succeeded
-assert_contains "$events" "php cwd=$sandbox/with space/comics/backend args=-r"
-end_case
-
-begin_case 'post-deploy over SSH falls back to the FTP root when SSH_REMOTE_PATH is unset'
-make_rsync_deploy
-mkdir -p "$sandbox/ftp-root/backend"
-printf 'SSH_REMOTE_PATH=\nFTP_REMOTE_ROOT=%q\n' "$sandbox/ftp-root" >> "$laptop/scripts/.env.deploy"
-run "$laptop/scripts/post-deploy.sh" --ssh --action health
-assert_succeeded
-assert_contains "$events" "php cwd=$sandbox/ftp-root/backend args=-r"
-end_case
-
 # --- cases: _post-deploy.php --------------------------------------------
 
 make_runner() {
@@ -1005,77 +746,6 @@ make_runner
 run_runner wrong
 assert_output_contains 'Not found.'
 case "$last_output" in *'[post-deploy] done:'*) fail 'A wrong token ran the action.' ;; esac
-end_case
-
-# --- cases: server-install.sh -------------------------------------------
-
-make_install() {
-  app="$sandbox/app"
-  install_scripts "$app"
-  mkdir -p "$app/backend"
-  write_stub git <<'EOF'
-EOF
-  write_stub composer <<'EOF'
-EOF
-  write_stub node <<'EOF'
-EOF
-  # Behaves as PHP does: php -m and extension_loaded both go by the registered
-  # module name, which for OPcache is "Zend OPcache" and not "opcache".
-  write_stub php <<'EOF'
-extensions="${FAKE_PHP_EXTENSIONS:-pdo_mysql,intl,mbstring,zip,zlib,xsl,gd,Zend OPcache}"
-case "$1" in
-  -m) printf '%s\n' "$extensions" | tr ',' '\n' ;;
-  -r)
-    case "$2" in
-      *PHP_MAJOR_VERSION*) printf '8.3' ;;
-      *gd_info*) printf 'yes' ;;
-      *extension_loaded*)
-        printf ',%s,\n' "$extensions" | grep -qiF ",$4," ;;
-    esac
-    ;;
-esac
-EOF
-}
-
-begin_case 'the installer accepts a host whose PHP reports Zend OPcache'
-make_install
-run env APP_DIR="$app" "$app/scripts/server/server-install.sh"
-assert_succeeded
-case "$last_output" in *'not loaded'*) fail "A complete host was rejected: $last_output" ;; esac
-end_case
-
-begin_case 'the installer still stops when an extension really is missing'
-make_install
-run env APP_DIR="$app" FAKE_PHP_EXTENSIONS='pdo_mysql,intl,mbstring,zip,zlib,xsl,Zend OPcache' "$app/scripts/server/server-install.sh"
-assert_refused "PHP extension 'gd' not loaded"
-run env APP_DIR="$app" FAKE_PHP_EXTENSIONS='pdo_mysql,intl,mbstring,zip,zlib,xsl,gd' "$app/scripts/server/server-install.sh"
-assert_refused "PHP extension 'Zend OPcache' not loaded"
-end_case
-
-begin_case 'the installer asks real PHP for a name real PHP knows'
-if "$real_php" -m | grep -qi '^Zend OPcache$'; then
-  # shellcheck disable=SC2016 # PHP source, not a shell expansion.
-  "$real_php" -r 'exit(extension_loaded($argv[1]) ? 0 : 1);' -- 'Zend OPcache' || fail 'Real PHP does not answer to the name the installer uses.'
-fi
-assert_contains "$scripts_dir/server/server-install.sh" '"Zend OPcache"'
-end_case
-
-begin_case 'the install template keeps login throttling on and configurable'
-make_install
-run env APP_DIR="$app" "$app/scripts/server/server-install.sh"
-assert_succeeded
-assert_contains "$app/backend/.env.local" 'LOGIN_RATE_LIMIT_ENABLED=1'
-end_case
-
-begin_case 'the second install round passes the public URL from the env file to the first build'
-make_install
-printf 'APP_URL=https://from-env-file.invalid\r\n' > "$app/backend/.env.local"
-write_script "$app/scripts/server/server-deploy.sh" <<'EOF'
-printf 'build app_url=%s\n' "$APP_URL" >> "$EVENTS"
-EOF
-run env -u APP_URL APP_DIR="$app" "$app/scripts/server/server-install.sh"
-assert_succeeded
-assert_contains "$events" 'build app_url=https://from-env-file.invalid'
 end_case
 
 # --- cases: build-release.sh --------------------------------------------

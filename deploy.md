@@ -5,7 +5,7 @@ This guide takes the project from your **WSL2 Ubuntu** dev environment to a
 hosting). It uses only Docker on the dev side — you don't need to install Node,
 Composer or PHP on your host.
 
-> **Have SSH + git on the server?** Use [SSH-deploy.md](SSH-deploy.md) instead
+> **Deploying to O2Switch?** Follow the [host-pull guide](docs/continuous-deployment.md)
 > — it's faster, cleaner, and keeps secrets off your laptop. The same
 > `scripts/.env.deploy` file drives both flows.
 
@@ -699,7 +699,7 @@ The deploy scripts apply some defaults. **Don't relax them without thinking.**
 6. **Plaintext FTP is forbidden** in production (it sends your password and
    your release files in cleartext). The default protocol in
    `.env.deploy.example` is `ftps`. Use `sftp` if your host supports it (you
-   may need to switch to a different docker image or a `--ssh` SSH workflow).
+   may need to switch to a compatible build image or the O2Switch host build).
 
 7. **Don't reuse `PROD_APP_SECRET` between staging and prod.** Generate a
    fresh one for each environment.
@@ -724,7 +724,7 @@ The deploy scripts apply some defaults. **Don't relax them without thinking.**
 | `scripts/.env.deploy`                             | Your real credentials (gitignored).                       |
 | `scripts/build-release.sh`                        | Builds `release/` from scratch using Docker.              |
 | `scripts/deploy-ftp.sh`                           | Uploads `release/` to FTP via dockerized `lftp`.          |
-| `scripts/post-deploy.sh`                          | Calls `_post-deploy.php` (or runs commands via SSH).      |
+| `scripts/post-deploy.sh`                          | Calls `_post-deploy.php`.      |
 | `scripts/deploy.sh`                               | Wrapper that chains the three above.                      |
 | `scripts/asset-retention.sh`                      | Decides which superseded frontend chunks a deploy may delete. |
 | `scripts/deploy/htaccess.dist`                    | Apache rewrite + security headers (copied to `public/.htaccess`). |

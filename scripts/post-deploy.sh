@@ -2,13 +2,7 @@
 # =============================================================================
 # post-deploy.sh
 # -----------------------------------------------------------------------------
-# Runs the post-upload tasks on the production server. Two modes are supported:
-#
-# 1) HTTP mode (FTP-only hosts): hits the token-protected
-#    public/_post-deploy.php endpoint shipped by build-release.sh.
-#
-# 2) SSH mode: skips _post-deploy.php and runs Symfony console directly over
-#    SSH (set SSH_HOST in scripts/.env.deploy and use --ssh).
+# Runs post-upload tasks through the token-protected FTP release endpoint.
 #
 # Usage:
 #   ./scripts/post-deploy.sh                # health -> migrate -> cache-clear -> smoke (HTTP)
@@ -16,7 +10,6 @@
 #   ./scripts/post-deploy.sh --action migrate
 #   ./scripts/post-deploy.sh --action cache-clear
 #   ./scripts/post-deploy.sh --action smoke
-#   ./scripts/post-deploy.sh --ssh          # use SSH instead of HTTP
 # =============================================================================
 
 set -euo pipefail
@@ -36,16 +29,14 @@ set -a
 source "$ENV_FILE"
 set +a
 
-USE_SSH=0
 ACTIONS=()
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        --ssh)        USE_SSH=1; shift ;;
         --action)     ACTIONS+=("$2"); shift 2 ;;
         --action=*)   ACTIONS+=("${1#--action=}"); shift ;;
         -h|--help)
-            sed -n '2,20p' "${BASH_SOURCE[0]}"
+            sed -n '2,13p' "${BASH_SOURCE[0]}"
             exit 0
             ;;
         *)            ACTIONS+=("$1"); shift ;;
@@ -154,54 +145,12 @@ smoke_call() {
 }
 
 # =============================================================================
-# SSH mode (optional, more reliable when available)
-# =============================================================================
-ssh_call() {
-    local action="$1"
-    : "${SSH_HOST:?SSH_HOST not set in .env.deploy}"
-    : "${SSH_USER:?SSH_USER not set in .env.deploy}"
-    local target="${SSH_USER}@${SSH_HOST}"
-    # SSH_REMOTE_PATH and FTP_REMOTE_ROOT both name the directory that contains
-    # backend/, and bin/console lives inside it.
-    local project_root="${SSH_REMOTE_PATH:-${FTP_REMOTE_ROOT:-}}"
-    [ -n "$project_root" ] || fail "SSH_REMOTE_PATH not set in .env.deploy"
-    local remote_path remote_command
-    remote_path="$(printf '%q' "${project_root%/}/backend")"
-    local ssh_opts=(-p "${SSH_PORT:-22}")
-    [ -z "${SSH_KEY:-}" ] || ssh_opts+=(-i "$SSH_KEY")
-
-    case "$action" in
-        health)
-            remote_command="cd ${remote_path} && php -r 'echo PHP_VERSION;' && echo"
-            ;;
-        migrate)
-            remote_command="cd ${remote_path} && php bin/console doctrine:migrations:migrate --no-interaction --allow-no-migration --env=prod"
-            ;;
-        upgrade-data)
-            remote_command="cd ${remote_path} && php bin/console app:migrate-dropbox-tokens --env=prod && php bin/console app:backfill-comic-file-size --env=prod"
-            ;;
-        cache-clear)
-            remote_command="cd ${remote_path} && php bin/console cache:clear --env=prod && php bin/console cache:warmup --env=prod"
-            ;;
-        *)
-            fail "Unknown action: $action"
-            ;;
-    esac
-
-    # Values are expanded locally into SSH's single remote command argument.
-    # shellcheck disable=SC2029
-    ssh "${ssh_opts[@]}" "$target" "$remote_command"
-}
-
-# =============================================================================
 # Run
 # =============================================================================
 for a in "${ACTIONS[@]}"; do
     log "===== ${a} ====="
     if [ "$a" = "smoke" ]; then
         smoke_call
-    elif [ "$USE_SSH" = "1" ]; then
-        ssh_call "$a"
     else
         http_call "$a"
     fi
