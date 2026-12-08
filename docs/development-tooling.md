@@ -59,16 +59,31 @@ npm run check:csp      # strict Content-Security-Policy in nginx
 
 `check:seo` reads `APP_URL` and inspects a build, so run `npm run build` with the same `APP_URL` first. It also requires the built `index.html` to contain the public landing copy from `src/lib/landing-copy.js`, because production serves that file to crawlers that never run the React tree. `check:tools` is what stops an edit to a script under `scripts/comic-conversion/` shipping a download that no longer matches the checksum displayed beside it.
 
-CI also runs ShellCheck across every Bash deployment and conversion script, then
-executes the Unix and Windows conversion suites on their native runners. The
-download checksum check proves that the published archives match the source;
-the platform suites prove that the source still converts, skips, reports, and
-cleans up correctly. `scripts/tests/test-deploy-scripts.sh` runs the backup, build,
-deploy and post-deploy scripts against temporary directories with `ssh` and `docker`
-stubbed; it needs `rsync`, `php`, `git` and `lftp` on the host and contacts no server.
-FTP deletion cases execute the generated mirror commands with lftp's local file
-transport, checking that originals, quarantine and staged chunks survive in every
-scope while obsolete application files are deleted.
+CI runs ShellCheck on the Bash deployment and conversion scripts and runs the
+Unix and Windows conversion suites on their native runners. The deployment jobs
+use disposable directories. `scripts/tests/test-deploy-scripts.sh` exercises
+standalone backups, FTP mirrors and post-deployment checks without contacting
+a host. It needs rsync, PHP, Git, lftp and Python.
+
+The O2Switch deployment job runs PHP lint and the following offline tests. Install
+the locked backend dependencies with
+`composer install --working-dir=backend --no-dev --no-plugins --no-scripts`.
+Run the shell fixtures with a writable home directory under `/home` for the
+template installer's path rules.
+
+```bash
+shellcheck scripts/o2switch/*.sh tests/o2switch/*.sh
+php tests/o2switch/deploy-test.php
+php tests/o2switch/health-test.php
+php tests/o2switch/branch-routing-test.php
+bash tests/o2switch/install-targets-test.sh
+bash tests/o2switch/hooks-test.sh
+```
+
+The fixtures cover exact push CI routing, separate target installs, the build
+commands and target origin, staging protection, backup failure before migration,
+and persistent comic storage. The [owner guide](continuous-deployment.md) lists
+the first-run host verification steps.
 
 ### Content-Security-Policy
 
@@ -130,7 +145,7 @@ npm run check:tools --prefix frontend
 npm run check:csp --prefix frontend
 ```
 
-The `frontend_dev` container mounts `./frontend` and exactly one file out of `scripts/` — the route generator. Mounting the whole directory would put `scripts/.env.deploy`, which can hold production FTP/SSH credentials, inside a container that runs `npm install` on every start. `check:tools` needs `scripts/comic-conversion/`, and `check:csp` needs `scripts/generate-csp.mjs`, so in the container they stop with a missing source file. `frontend/src/lib/conversion-tools.test.js` fails with `check:tools` because it shells out to the same check.
+The `frontend_dev` container mounts `./frontend` and exactly one file out of `scripts/` — the route generator. Mounting the whole directory would put `scripts/.env.deploy`, which can hold production FTP credentials, inside a container that runs `npm install` on every start. `check:tools` needs `scripts/comic-conversion/`, and `check:csp` needs `scripts/generate-csp.mjs`, so in the container they stop with a missing source file. `frontend/src/lib/conversion-tools.test.js` fails with `check:tools` because it shells out to the same check.
 
 So `docker compose exec frontend_dev npm test` reports a failure that CI does not. It is the mount, not the repository. Run the frontend suite from the host when you need a clean result.
 
@@ -149,6 +164,7 @@ cd backend
 composer validate --strict
 composer audit --locked --no-dev
 php bin/console lint:container --env=test
+php bin/console lint:yaml config --parse-tags
 php bin/console lint:twig templates   # all Twig; currently mail
 php bin/console doctrine:schema:validate --env=test
 composer analyse      # PHPStan
@@ -167,9 +183,54 @@ extensions and no baseline. A finding must be resolved in the code or explained
 by a narrowly scoped type assertion; generating a baseline would hide new debt
 and is not part of the workflow.
 
+## Repository checks
+
+The `validate-repository` job checks files that no application suite reads.
+Each tool runs from the same pinned image in CI and locally, from the
+repository root:
+
+```bash
+# GitHub Actions workflows; also shellchecks every run: block
+docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:1.7.12 -no-color
+
+# Dockerfiles, with the rules in .hadolint.yaml
+for f in docker/*/Dockerfile; do
+  docker run --rm -i -v "$PWD/.hadolint.yaml:/.config/hadolint.yaml:ro" \
+    hadolint/hadolint:v2.15.1 hadolint --config /.config/hadolint.yaml - < "$f"
+done
+
+# The Compose file
+docker compose config --quiet
+
+# Relative links and #anchors between Markdown files (offline: external URLs
+# are not fetched)
+docker run --rm -v "$PWD:/input:ro" -w /input lycheeverse/lychee:0.24.2 \
+  --offline --include-fragments --hidden --no-progress \
+  --exclude-path node_modules --exclude-path backend/vendor './**/*.md'
+```
+
+hadolint fails on warnings and reports info-level suggestions without failing.
+`.hadolint.yaml` turns off exactly two rules, DL3008 and DL3018 (pin distro
+package versions): the base image tag is the pin, and package-level pins break
+the build whenever the distribution's repository moves on.
+
+### Security scanning
+
+- **CodeQL** (`.github/workflows/codeql.yml`) analyses the JavaScript and
+  TypeScript sources and the workflows with the `security-extended` queries on
+  pull requests, on pushes to `main` and `develop`, and weekly. Findings appear
+  under Security → Code scanning and on the pull request. CodeQL has no PHP
+  support; PHPStan is the backend's static analysis.
+- **Dependency Review** (`.github/workflows/dependency-review.yml`) fails a
+  pull request that adds or upgrades to a runtime dependency with a published
+  advisory of any severity, in `package-lock.json` or `composer.lock`. Like the
+  audit commands above, it does not block on development-only packages.
+
 ## What CI enforces
 
-`.github/workflows/build-frontend.yml` ("Validate Application") runs every command on this page — both halves — on pull requests into `main`, `develop`, `feature/**`, `docs/**`, `fix/**` and `ci/**`, and on pushes to `main` and `develop`. It validates and does not deploy.
+`.github/workflows/build-frontend.yml` ("Validate Application") runs every command on this page — both halves — on pull requests into `main`, `develop`, `feature/**`, `docs/**`, `fix/**` and `ci/**`, and on pushes to `main` and `develop`. It validates and does not deploy. CodeQL
+and Dependency Review run as their own workflows, described under
+[Security scanning](#security-scanning).
 
 Follow [AGENTS.md](../AGENTS.md) for verification scope: run relevant checks
 locally, expand them when the change could affect other areas, and require

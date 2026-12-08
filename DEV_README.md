@@ -379,7 +379,7 @@ a queue adds is automatic retry and a response that does not wait on SMTP.
 
 `SHARE_NOTIFICATION_TRANSPORT_DSN` switches it, once
 `messenger:consume share_notifications` is actually running — see
-[SSH-deploy.md §7.3](SSH-deploy.md#73-symfony-messenger-consumer--optional).
+[host maintenance](docs/host-maintenance.md#symfony-messenger-consumer).
 Tests pin the transport to `sync://` so they exercise the handler whichever way
 an installation is configured.
 
@@ -801,7 +801,7 @@ is kept for **30 days past its expiry** and then deleted by
 `app:cleanup-expired-shares`, alongside the expired invitations that command
 already sweeps. That command has to be **scheduled on the server**; nothing runs
 it on its own, and an instance without the cron keeps every dead code for ever
-(see [SSH-deploy.md §7](SSH-deploy.md#7-background-jobs-cron--systemd-timers)).
+(see [host maintenance](docs/host-maintenance.md)).
 An administrator can run the same sweep by hand from **Admin → Sharing codes**,
 which is a fallback for a broken cron rather than a substitute for one. It cannot be redeemed again the moment it dies, so keeping it is
 not a risk; but its owner is still asking how many people took it up and which
@@ -1759,7 +1759,7 @@ left in the failure transport for an operator to read.
 
 Switch it to `doctrine://default?auto_setup=0` once
 `messenger:consume share_notifications` runs as a service — see
-[SSH-deploy.md §7.3](SSH-deploy.md#73-symfony-messenger-consumer--optional).
+[host maintenance](docs/host-maintenance.md#symfony-messenger-consumer).
 Tests pin both transports to `sync://` so the handler runs inline regardless.
 
 #### Debugging Email Issues
@@ -2087,55 +2087,23 @@ Both are documented in
 
 ## Production Deployment
 
-### CI does not deploy
+### O2Switch host-pull deployment
 
-`.github/workflows/build-frontend.yml` is named **Validate Application** and is
-exactly that. It builds, lints, tests and audits both halves of the application
-on pull requests into `main`, `develop`, `feature/**`, `docs/**`, `fix/**` and
-`ci/**`, and on pushes to `main` and `develop`. It uploads the frontend build as
-an artifact and stops there.
+**Validate Application** builds, lints, tests and audits pull requests and pushes to
+`main` and `develop`. Separate O2Switch cron jobs build a checked commit from
+`develop` for staging and from `main` for production. The host backs up the database
+and uploads before migrations and verifies the new release over HTTPS before keeping it
+active. See the [installation and rollout guide](docs/continuous-deployment.md).
 
-This is deliberate, and the workflow says so at the bottom of the file: frontend
-and backend changes can depend on each other, so they ship together through the
-backup-gated release scripts rather than one half being FTP'd on merge. An
-earlier version of this project did deploy the frontend automatically, and
-`deploy.md` still carries the lessons from what that cost.
-
-### How a release actually goes out
-
-Two supported paths, both driven from `scripts/` and both gated on a verified
-backup:
-
-| Path | Guide | Use when |
-|---|---|---|
-| SSH + Git | [SSH-deploy.md](SSH-deploy.md) | The server has SSH and Git access — a VPS |
-| FTP/FTPS packages | [deploy.md](deploy.md) | Shared hosting with no shell |
-
-The scripts are `build-release.sh`, `deploy-ssh.sh`, `deploy-ftp.sh` and
-`post-deploy.sh`, with `scripts/server/` holding the install and backup helpers.
-They build the React application, install optimized production Composer
-dependencies, leave the host's `backend/.env.local` alone, and exclude
-`public/uploads/` from every transfer.
-
-Deployment configuration lives in `scripts/.env.deploy`, which is gitignored and
-never committed. The variables it holds — `DEPLOY_CONFIG_MODE`, `PROD_*`, `SSH_*`, `FTP_*` and
-`POST_DEPLOY_TOKEN` — are documented in the two guides above rather than
-duplicated here, because they are the thing most likely to drift.
-
-Runtime configuration is a deployment-mode decision. The default
-`DEPLOY_CONFIG_MODE=server-local` ships no dotenv file at all and reads the
-host's ignored `backend/.env.local`, so advertising is switched on there and
-`PROD_ADSENSE_*` in `scripts/.env.deploy` is not consulted. The opt-in
-`compiled` mode runs `composer dump-env prod` and bakes `PROD_*` into
-`backend/.env.local.php`, which Symfony then reads *instead of* `.env.local` —
-later edits to that file change nothing until the compiled one is regenerated or
-removed. See the production checklist in
-[docs/advertising.md](docs/advertising.md).
+For hosts without a shell, the [FTP/FTPS package guide](deploy.md) covers the manual
+release scripts and their independent database and files backup gate. Its deployment
+configuration lives in the ignored `scripts/.env.deploy`. Host-pull configuration lives
+in each target's private `control/config.json` and `shared/.env.local`.
 
 ### Before every release
 
 1. Verify a current database backup.
-2. Verify a current `backend/public/uploads/` backup.
+2. Verify a current backup of the target’s comic files.
 3. Confirm the backed-up `APP_DATA_KEY` matches production.
 4. Confirm the release checkout is clean, committed, and matches `origin/main`.
 5. Build and deploy frontend and backend as one release.
@@ -2163,6 +2131,6 @@ only — a command has to run for anything to be deleted. A production instance
 needs `app:cleanup-logs`, `app:cleanup-personal-data` and
 `app:cleanup-expired-shares` daily, plus `app:cleanup-content-reports`, and
 `app:dropbox-sync` if the instance uses Dropbox imports. Crontab examples are in
-[SSH-deploy.md §7](SSH-deploy.md#7-background-jobs-cron--systemd-timers);
+[host maintenance](docs/host-maintenance.md);
 content-report retention details are in
 [docs/content-reporting.md](docs/content-reporting.md#configuration).

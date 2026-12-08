@@ -1,0 +1,12 @@
+# hadolint configuration for docker/*/Dockerfile (run in CI by Validate Application).
+#
+# Warnings and errors fail the build; info-level suggestions are reported only.
+failure-threshold: warning
+
+ignored:
+  # Pinning distro package versions (apt-get install pkg=1.2-3, apk add
+  # pkg=1.2-r3) breaks the build whenever the base image's repository moves
+  # on, which for php:*-fpm and node:*-alpine is weekly. The base image tag is
+  # the pin that matters here.
+  - DL3008
+  - DL3018
