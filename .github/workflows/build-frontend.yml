@@ -52,6 +52,14 @@ jobs:
           sudo apt-get update
           sudo apt-get install --yes p7zip-full shellcheck lftp
 
+      - name: Set up PHP for deployment script tests
+        uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
+        with:
+          php-version: "8.2"
+          extensions: xml, zip
+          tools: composer:v2
+          coverage: none
+
       - name: Audit production dependencies
         run: npm run audit:production
 
