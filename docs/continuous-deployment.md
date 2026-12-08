@@ -145,5 +145,7 @@ use `retry` for a corrected attempt at the same SHA.
 
 To update the installed controller or hooks, disable polling, wait for the deployment to finish,
 update that target's checkout to a reviewed commit and rerun its installer. Check configuration
-and status before re-enabling. The pinned controller reports a skipped command when a deployment
-holds its lock, so confirm that `status` shows polling disabled before reinstalling controls.
+and status before re-enabling. While a deployment holds the lock, `disable`, `retry` and
+`rollback` exit nonzero and change nothing; run them again once it has finished. Only the cron
+`poll` exits 0 when it skips. Confirm that `status` shows polling disabled before reinstalling
+controls.
