@@ -95,6 +95,10 @@ jobs:
         working-directory: .
         run: scripts/tests/test-deploy-scripts.sh
 
+      - name: Test local Docker CLI helper
+        working-directory: .
+        run: scripts/tests/test-docker-cli-env.sh
+
       - name: Build production frontend
         run: npm run build
         env:
