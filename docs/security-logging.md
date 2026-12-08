@@ -124,7 +124,7 @@ keeping everything forever. Schedule the command:
 This is one of three commands a production instance must have scheduled — the
 others apply the personal-data and sharing retention above. The full list, with
 what breaks if each is missing, is in
-[SSH-deploy.md §7](../SSH-deploy.md#7-background-jobs-cron--systemd-timers).
+[host maintenance](host-maintenance.md).
 
 `--dry-run` reports what would go without removing anything. Expired files are
 removed along with the month and year folders they empty; the stream root stays,

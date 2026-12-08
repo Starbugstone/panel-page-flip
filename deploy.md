@@ -5,7 +5,7 @@ This guide takes the project from your **WSL2 Ubuntu** dev environment to a
 hosting). It uses only Docker on the dev side — you don't need to install Node,
 Composer or PHP on your host.
 
-> **Have SSH + git on the server?** Use [SSH-deploy.md](SSH-deploy.md) instead
+> **Deploying to O2Switch?** Follow the [host-pull guide](docs/continuous-deployment.md)
 > — it's faster, cleaner, and keeps secrets off your laptop. The same
 > `scripts/.env.deploy` file drives both flows.
 
@@ -499,9 +499,43 @@ cannot verify a backup is a release you should not start.
 
 ## 7. What about GitHub Actions?
 
-[O2Switch continuous deployment](docs/continuous-deployment.md) uses SSH to
-release the validated frontend and backend together after a successful backup.
-The FTPS procedure in this guide is the manual path for hosts without SSH.
+`.github/workflows/build-frontend.yml` is named **Validate Application** and no
+longer deploys anything. It builds, lints, tests and audits both halves on pull
+requests and on pushes to `main` and `develop`, uploads the frontend build as an
+artifact, and stops. The workflow file says so in a comment at the bottom.
+
+An earlier version of it did FTP `dist/` into `backend/public/` when a PR from
+`develop` was merged. That is gone deliberately, for two reasons:
+
+1. **Frontend and backend can depend on each other.** Shipping the frontend on
+   merge and the backend by hand some time later is a window in which the
+   deployed pair was never tested together.
+2. **Nothing gated it on a backup.** The scripts in `scripts/` do.
+
+So the release path is the one in this document: build locally or on a runner
+you control, verify the backup, deploy both halves, run post-deploy.
+
+If you do want it automated, extend the workflow to call these same scripts
+rather than reintroducing an FTP step — the runners have Docker, so they work
+unchanged:
+
+```yaml
+- name: Build release
+  run: ./scripts/build-release.sh
+- name: Deploy
+  env:
+    POST_DEPLOY_TOKEN: ${{ secrets.POST_DEPLOY_TOKEN }}
+    FTP_HOST: ${{ secrets.FTP_SERVER }}
+    FTP_USER: ${{ secrets.FTP_USERNAME }}
+    FTP_PASSWORD: ${{ secrets.FTP_PASSWORD }}
+    # …
+  run: |
+    ./scripts/deploy-ftp.sh
+    ./scripts/post-deploy.sh
+```
+
+Keep the backup verification in front of it, or you have rebuilt the problem the
+scripts exist to prevent.
 
 ---
 
@@ -665,7 +699,7 @@ The deploy scripts apply some defaults. **Don't relax them without thinking.**
 6. **Plaintext FTP is forbidden** in production (it sends your password and
    your release files in cleartext). The default protocol in
    `.env.deploy.example` is `ftps`. Use `sftp` if your host supports it (you
-   may need to switch to a different docker image or a `--ssh` SSH workflow).
+   may need to switch to a compatible build image or the O2Switch host build).
 
 7. **Don't reuse `PROD_APP_SECRET` between staging and prod.** Generate a
    fresh one for each environment.
@@ -690,7 +724,7 @@ The deploy scripts apply some defaults. **Don't relax them without thinking.**
 | `scripts/.env.deploy`                             | Your real credentials (gitignored).                       |
 | `scripts/build-release.sh`                        | Builds `release/` from scratch using Docker.              |
 | `scripts/deploy-ftp.sh`                           | Uploads `release/` to FTP via dockerized `lftp`.          |
-| `scripts/post-deploy.sh`                          | Calls `_post-deploy.php` (or runs commands via SSH).      |
+| `scripts/post-deploy.sh`                          | Calls `_post-deploy.php`.      |
 | `scripts/deploy.sh`                               | Wrapper that chains the three above.                      |
 | `scripts/asset-retention.sh`                      | Decides which superseded frontend chunks a deploy may delete. |
 | `scripts/deploy/htaccess.dist`                    | Apache rewrite + security headers (copied to `public/.htaccess`). |

@@ -168,7 +168,7 @@ locked, so a slow validation is never mistaken for it. Two things remove them:
   somebody returning after cancelling is not refused over their own leftovers.
 - `app:cleanup-personal-data` clears every account's, which is what reclaims the
   space of an account that never comes back. It is
-  [already required daily](../SSH-deploy.md#7-background-jobs-cron--systemd-timers):
+  [already required daily](host-maintenance.md):
 
 ```cron
 0 3 * * * cd /var/www/comics/backend && php bin/console app:cleanup-personal-data --env=prod >> /var/log/comics-cleanup.log 2>&1

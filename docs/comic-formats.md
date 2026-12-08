@@ -8,7 +8,7 @@ New installations enable CBZ only. An administrator must open **Admin → Format
 
 ## Runtime requirements
 
-The development Docker image installs PHP ZIP, `7z`, Poppler (`pdfinfo` and `pdftocairo`), and `qpdf`. **Production is a separate server and provides none of that by default** — see [SSH-deploy.md](../SSH-deploy.md) for a VPS or [deploy.md](../deploy.md) for shared hosting.
+The development Docker image installs PHP ZIP, `7z`, Poppler (`pdfinfo` and `pdftocairo`), and `qpdf`. **Production is a separate server and provides none of that by default** — see [O2Switch deployment](continuous-deployment.md) or [deploy.md](../deploy.md) for shared hosting.
 
 What every host must provide is the `zip` and `zlib` PHP extensions, which read CBZ and PDF, and a GD built with JPEG and WebP for the page pipeline. Everything else is optional and only widens which formats can be offered.
 

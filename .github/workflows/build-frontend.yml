@@ -6,13 +6,16 @@ on:
   # the base branch, and a stack of four PRs runs its tests exactly once — on
   # the one at the bottom — leaving the rest reviewed by nothing until they are
   # retargeted.
+  #
+  # `develop` is an integration branch: work that wants manual testing on a real
+  # deployment lands there first and reaches main as one merge. It has to be a
+  # base here, or every PR into it is reviewed by nothing — and it has to be a
+  # push branch too, because what gets manually tested is the accumulated
+  # branch, not any single PR that went into it.
   pull_request:
     branches: [main, develop, 'feature/**', 'docs/**', 'fix/**', 'ci/**']
-  workflow_call:
-    inputs:
-      app_url:
-        type: string
-        required: true
+  push:
+    branches: [main, develop]
   workflow_dispatch:
 
 permissions:
@@ -20,13 +23,11 @@ permissions:
 
 concurrency:
   group: frontend-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: true
 
 jobs:
   validate-frontend:
     runs-on: ubuntu-latest
-    env:
-      BUILD_APP_URL: ${{ inputs.app_url || 'https://comics.starbugstone.com' }}
 
     defaults:
       run:
@@ -51,14 +52,6 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --yes p7zip-full shellcheck lftp
-
-      - name: Set up PHP for deployment script tests
-        uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
-        with:
-          php-version: "8.2"
-          extensions: xml, zip
-          tools: composer:v2
-          coverage: none
 
       - name: Audit production dependencies
         run: npm run audit:production
@@ -98,10 +91,6 @@ jobs:
         working-directory: .
         run: scripts/comic-conversion/tests/test-convert-cbr-to-cbz.sh
 
-      - name: Install locked PHP dependencies for the deployment runtime test
-        working-directory: backend
-        run: composer install --no-dev --no-plugins --no-scripts --no-interaction --no-progress
-
       - name: Test deployment scripts
         working-directory: .
         run: scripts/tests/test-deploy-scripts.sh
@@ -109,17 +98,14 @@ jobs:
       - name: Build production frontend
         run: npm run build
         env:
-          APP_URL: ${{ env.BUILD_APP_URL }}
+          APP_URL: https://comics.starbugstone.com
           VITE_BUILD_ID: ${{ github.run_id }}
           VITE_BUILD_TIME: ${{ github.event.head_commit.timestamp }}
 
       - name: Validate generated sitemap, robots and canonical metadata
         run: npm run check:seo
         env:
-          APP_URL: ${{ env.BUILD_APP_URL }}
-
-      - name: Record frontend build provenance
-        run: printf 'commit=%s\napp_url=%s\n' "$GITHUB_SHA" "$BUILD_APP_URL" > dist/deployment-commit.txt
+          APP_URL: https://comics.starbugstone.com
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v7
@@ -190,6 +176,37 @@ jobs:
         if: failure()
         run: docker compose logs
 
+  validate-o2switch-deployment:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up PHP
+        uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
+        with:
+          php-version: "8.2"
+          extensions: xml, zip, sodium
+          tools: composer:v2
+          coverage: none
+
+      - name: Install deployment test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes rsync shellcheck
+          composer install --working-dir=backend --no-dev --no-plugins --no-scripts --no-interaction --no-progress
+
+      - name: Check deployment hooks and run offline controller tests
+        run: |
+          shellcheck scripts/o2switch/*.sh tests/o2switch/*.sh
+          find scripts/o2switch tests/o2switch -name '*.php' -print0 | xargs -0 -n 1 php -l
+          php tests/o2switch/deploy-test.php
+          php tests/o2switch/health-test.php
+          php tests/o2switch/branch-routing-test.php
+          bash tests/o2switch/install-targets-test.sh
+          bash tests/o2switch/hooks-test.sh
+
   validate-windows-conversion-tool:
     runs-on: windows-latest
 
@@ -200,3 +217,5 @@ jobs:
       - name: Test Windows conversion tool
         shell: powershell
         run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/comic-conversion/tests/Test-ConvertCbrToCbz.ps1
+
+# The O2Switch host polls the complete push workflow result before building a release.

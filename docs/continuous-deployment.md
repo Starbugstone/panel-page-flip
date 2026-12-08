@@ -1,202 +1,149 @@
-# O2Switch continuous deployment
+# Continuous deployment on O2Switch
 
-**Deploy O2Switch** runs the complete [Validate Application workflow](../.github/workflows/build-frontend.yml)
-from the triggering revision. It deploys `develop` to `staging` and `main` to
-`production` after every validation job succeeds. Pull requests run **Validate
-Application** on their own and have no deployment job.
+O2Switch builds and deploys Panel Page Flip from the exact tip of each target's branch after a
+successful **push** run of [Validate Application](../.github/workflows/build-frontend.yml).
+The host verifies the repository, workflow, branch, event and SHA. A pull request, a manual CI
+run or a passing run for the same SHA on the other branch cannot authorize deployment.
+[Controller provenance](../scripts/o2switch/README.md).
 
-Manual runs of **Deploy O2Switch** default to `validation-only`. Select
-`staging` on `develop` or `production` on `main` to deploy the selected branch
-head after validation. A mismatched selection runs validation only. GitHub
-makes manual dispatch available once the deploy workflow exists on the default
-branch. Staging's push trigger can be proved before that first promotion.
+| Target | Branch | Public URL | Example deployment root |
+|---|---|---|---|
+| Staging (preprod) | `develop` | `https://dev.comics.starbugstone.com` | `/home/ACCOUNT/apps/panel-page-flip-preprod` |
+| Production | `main` | `https://comics.starbugstone.com` | `/home/ACCOUNT/apps/panel-page-flip-production` |
 
-## GitHub setup
+## Install and configure each target
 
-Before enabling production, choose how staging and production will be isolated.
-
-- **Preferred** — Use separate O2Switch/cPanel accounts with distinct Unix
-  users, deploy keys and API tokens. Give each account access only to its own
-  checkout, runtime configuration and backups.
-- **Shared account** — The staging SSH key and staging PHP code can access the
-  production checkout and its `.env.local` when they run as the same Unix
-  user. Separate directories, databases and GitHub environments do not change
-  those filesystem permissions. Treat write access to `develop` as production
-  access. Before enabling production, the owner must apply these settings in
-  **Settings → Rules → Rulesets**.
-  - Set **protect develop** to **Active** and confirm it targets `develop`.
-    Clear **Restrict updates** so reviewed PRs can update the branch.
-  - On **protect develop** and **main protection**, enable **Require a pull
-    request before merging**, set **Required approvals** to at least **1**,
-    enable **Dismiss stale pull request approvals when new commits are pushed**,
-    and leave the bypass list empty. Keep **Restrict deletions** and **Block
-    force pushes** enabled, and confirm **main protection** is **Active** and
-    targets `main`. [GitHub ruleset settings](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets)
-
-In **Settings → Environments**, create `staging` first and restrict its
-**Deployment branches and tags** to the branch `develop`. After proving
-staging, create `production` and restrict it to `main`. For automatic
-production deployment, leave required reviewers and wait timers off on the
-production environment and use the protected branch for release review.
-
-Set these variables separately in each environment.
-
-| Variable | Value |
-|---|---|
-| `APP_URL` | `https://dev.comics.starbugstone.com` for staging and `https://comics.starbugstone.com` for production. Match the application's runtime `APP_URL`. |
-| `O2_REMOTE_PATH` | Absolute path to this environment's Git checkout, for example `/home/STAGING_ACCOUNT/apps/staging/panel-page-flip`. |
-| `O2_BACKUP_COMMAND` | Absolute path to a server-owned executable that backs up this environment's database and uploads, for example `/home/STAGING_ACCOUNT/bin/backup-comics-staging`. |
-| `O2_WEB_USER` | Optional. Runtime owner. Defaults to `O2_SSH_USER`. |
-| `O2_WEB_GROUP` | Optional. Runtime group. Defaults to `O2_WEB_USER`. |
-
-Set these encrypted secrets separately in each environment.
-
-| Secret | Value |
-|---|---|
-| `CPANEL_SERVER` | cPanel hostname without a scheme, port or path. The workflow uses HTTPS on port 2083. |
-| `CPANEL_USERNAME` | cPanel account name. |
-| `CPANEL_API_TOKEN` | Dedicated API token with access to `SshWhitelist/list`, `add` and `remove`. |
-| `O2_SSH_HOST` | SSH hostname. The O2Switch whitelist opens SSH port 22. |
-| `O2_SSH_USER` | SSH account authorized to deploy to that checkout. |
-| `O2_SSH_PRIVATE_KEY` | Dedicated, unencrypted deploy private key. Authorize its public key on the server. |
-| `O2_SSH_KNOWN_HOSTS` | Verified OpenSSH host-key entry for `O2_SSH_HOST`, obtained through a trusted channel. |
-| `STAGING_BASIC_AUTH_USERNAME` | Staging only. Dedicated cPanel Directory Privacy smoke-test account. |
-| `STAGING_BASIC_AUTH_PASSWORD` | Staging only. The smoke-test account's password. |
-
-After creating each environment in Settings, the owner can set its values
-there or use `gh` from the repository. For example, for staging:
-
-```bash
-# Replace STAGING_ACCOUNT and file paths with values for this environment.
-gh variable set APP_URL --env staging --body 'https://dev.comics.starbugstone.com'
-gh variable set O2_REMOTE_PATH --env staging --body '/home/STAGING_ACCOUNT/apps/staging/panel-page-flip'
-gh variable set O2_BACKUP_COMMAND --env staging --body '/home/STAGING_ACCOUNT/bin/backup-comics-staging'
-
-# gh prompts for each value. Use local files for multiline SSH material.
-for name in CPANEL_SERVER CPANEL_USERNAME CPANEL_API_TOKEN O2_SSH_HOST O2_SSH_USER \
-    STAGING_BASIC_AUTH_USERNAME STAGING_BASIC_AUTH_PASSWORD; do
-    gh secret set "$name" --env staging
-done
-gh secret set O2_SSH_PRIVATE_KEY --env staging < /path/to/staging-deploy-key
-gh secret set O2_SSH_KNOWN_HOSTS --env staging < /path/to/staging-known-hosts
-```
-
-Repeat for `production` with its values and omit the two staging secrets. Keep
-database, encryption, mail and third-party application credentials in the
-server's runtime configuration.
-
-## O2Switch setup
-
-1. Prepare separate Git checkouts on the corresponding branches. Each checkout
-   needs outbound access to GitHub and working PHP CLI, Composer, Git, `flock`,
-   Bash and the backup toolchain. Confirm the deploy user's SSH login shell
-   interprets Bash quoting, including `$'…'`, when invoking a remote command.
-   Confirm that PHP CLI and web PHP use the same application configuration.
-   Point the domain's document root at the checkout's `backend/public` and
-   set up HTTPS.
-2. In each checkout, create `.panel-page-flip-environment` containing the single
-   line `staging` or `production`, respectively. Keep the checkout's tracked
-   source and `backend/public/.htaccess` clean. The deployed frontend
-   `backend/public/index.html` can differ from the tracked development placeholder.
-3. Set `APP_ENV=prod`, `APP_DEBUG=0` and the matching `APP_URL` in the server's
-   Symfony configuration. Install production Composer dependencies once so the
-   deployment can resolve the existing runtime with Symfony Dotenv before backup.
-4. Install one executable backup wrapper outside each checkout and web root.
-   Set a separate, writable `BACKUP_ROOT` for each environment. Use the backup
-   helper supplied by CI so the first release can use the current safeguards
-   even when the live checkout still has an older script. For example:
+1. Set up staging first. Use a separate Git checkout, database and user, application secrets,
+   uploads, backups and cron entry per target. The two checkouts also keep Git's `FETCH_HEAD`
+   independent. If the targets share a cPanel account, both run as the same Unix user and can
+   read each other's data. Treat development code deployment on that account as production
+   access and use dedicated cPanel accounts if you need filesystem isolation. For private
+   Git access, use a read-only deploy key and verify GitHub's SSH host key.
+2. Select a PHP CLI binary that matches the site's PHP version and extensions. The application
+   uses PHP 8.2–8.4 with PDO MySQL, Intl, XML/DOM, Mbstring, Sodium, Zip and GD. Install Composer
+   2, Node.js 22.12 or later and npm, `mariadb-dump`, rsync, Git, Bash, tar, flock and GNU timeout.
+   Enable PHP's `allow_url_fopen` for the controller's HTTPS checks. Run
+   `app:comic-formats:check` after deployment to check the archive and PDF tools.
+   [Comic format requirements](comic-formats.md).
+3. Switch the dedicated checkouts to their reviewed target branches. In each account, replace
+   the sample paths and run the matching command. Fresh installations start with polling
+   disabled.
 
    ```bash
-   #!/usr/bin/env bash
-   set -euo pipefail
-   export BACKUP_ROOT=/home/STAGING_ACCOUNT/backups/panel-page-flip-staging
-   exec "${DEPLOY_BACKUP_HELPER:?Set the path to the current backup-comics.sh}"
+   staging_checkout=/home/ACCOUNT/repositories/panel-page-flip-preprod
+   staging_root=/home/ACCOUNT/apps/panel-page-flip-preprod
+   php_bin=/ABSOLUTE/PATH/TO/php
+   bash "$staging_checkout/scripts/o2switch/install-preprod.sh" "$staging_root" "$php_bin"
+
+   production_checkout=/home/ACCOUNT/repositories/panel-page-flip-production
+   production_root=/home/ACCOUNT/apps/panel-page-flip-production
+   bash "$production_checkout/scripts/o2switch/install-production.sh" "$production_root" "$php_bin"
    ```
 
-   The deploy supplies `APP_DIR`, the effective Symfony database URL, and
-   `DEPLOY_BACKUP_HELPER` to this wrapper. For a manual backup test, provide
-   `APP_DIR` and set `DEPLOY_BACKUP_HELPER` to a copy of the current
-   `scripts/server/backup-comics.sh` on the host. Verify a restore of the
-   database and uploads together with the corresponding `APP_DATA_KEY`.
-5. Confirm that **Manage API Tokens** is available for your cPanel account.
-   On staging first, test whether `SshWhitelist/list` works with the API token
-   and cPanel 2FA enabled. The workflow sends the API token only. Confirm with
-   O2Switch if a separate one-time code is required or token creation is
-   unavailable before proceeding. Review the SSH fingerprint through a trusted
-   channel and give the deploy identity access to its checkout.
+4. In each root, finish the private `control/config.json`. Check the installed repository
+   path and URL, set the absolute PHP and Composer executable paths and Node bin directory,
+   and optionally set the private `ssh_key` for the outbound Git fetch. The configured
+   workflow is `build-frontend.yml`, with `profile=custom`, `health_mode=symfony` and
+   `report_github=false`. Put the GitHub API token with repository Actions read access in
+   `shared/github-token`. Keep that file, `control/config.json`, the SSH key and
+   `shared/.env.local` mode `600`. The control directory and backup copies belong outside
+   the document root.
+5. Fill in the target's `shared/.env.local`, which every release links as its local Symfony
+   configuration. Use `APP_ENV=prod`, `APP_DEBUG=0`, the same `APP_URL` as the controller,
+   and real database, mail and application settings. Set the actual database server version
+   in `DATABASE_URL` and percent-encode reserved characters in credentials. Configure the
+   same PHP environment for CLI and web requests. Transfer existing application secrets
+   securely, including the original `APP_DATA_KEY` for an existing database. Generate
+   independent keys for new databases. Set AdSense and Analytics in this shared file.
+   [Application key](application-data-key.md), [runtime variable reference](../backend/.env.example),
+   [advertising](advertising.md) and [analytics](analytics.md).
+6. Create `shared/uploads/comics` explicitly. On an existing site, pause web writes and
+   maintenance jobs at cutover and copy the old `backend/public/uploads/` contents into
+   `shared/uploads/` and `backend/var/quarantine/` into `shared/quarantine/`. Also transfer
+   `backend/var/upload-staging/` and `backend/var/log/` when preserving those files.
+   Keep the target's `COMICS_DIRECTORY` set to the absolute `shared/uploads/comics` path.
+   Verify the PHP account can read and write shared storage. Preserve a matching database
+   and files backup before switching the web root.
+7. Point the domain's document root to **`<target-root>/current/public`** over HTTPS. This serves
+   the same Symfony front controller and frontend asset paths as the old
+   `backend/public` layout. Enable Apache rewrites, headers, directory overrides and traversal
+   through the `current` symlink. PHP runs as the cPanel application user. Serve the
+   current release from this domain before running the first deployment so its health probe
+   reaches the same installation. Keep the old site available for recovery during the first
+   cutover. [Pinned template host setup guide](https://github.com/Starbugstone/test-auto-deploy/blob/9e94f204b7fcaa68313c09590bd01f1dac22b74c/docs/o2switch-setup.md).
 
-### Staging isolation and access
+## Staging access and isolation
 
-- Use a separate database, database credentials, `APP_SECRET`, `APP_DATA_KEY`,
-  uploads, cache, logs, third-party credentials and backup root. Use no
-  unsanitized production data. Set `STAGING_ISOLATION_CONFIRMED=1` after
-  reviewing the separation.
-- Set `ADSENSE_ENABLED=false`, `GOOGLE_ANALYTICS_ENABLED=false` and
-  `MAILER_DSN=null://null`. A reviewed test mail sink can be used with
-  `STAGING_MAIL_SAFETY_CONFIRMED=1`.
-- Use cPanel **Directory Privacy** on the staging-only ancestor directory
-  (for example `/home/STAGING_ACCOUNT/apps/staging`). Verify Apache applies the
-  rules down to `backend/public`. Keep the authentication directives in that
-  ancestor's host-owned `.htaccess`. Deployment installs the repository's
-  hardened `backend/public/.htaccess` on both environments.
-- In the same staging-only Apache configuration, set
-  `Header always set X-Robots-Tag "noindex, nofollow, noarchive"` and serve a
-  `robots.txt` with `User-agent: *` and `Disallow: /` for the initial manual
-  release. CI preserves the staging robots rule. Verify that `/`, `/api/config`
-  and the live JavaScript asset return `401` anonymously and load as expected
-  with the smoke credentials. The preflight checks these before opening the
-  firewall.
+Use synthetic or sanitized data and independent third-party configuration. In staging
+`shared/.env.local`, set `STAGING_ISOLATION_CONFIRMED=1` after checking isolation. Set
+`ADSENSE_ENABLED=false`, `GOOGLE_ANALYTICS_ENABLED=false` and `MAILER_DSN=null://null`.
+For a reviewed test mail sink, set `STAGING_MAIL_SAFETY_CONFIRMED=1`.
 
-## Rollout
+Use cPanel Directory Privacy on a dedicated, non-serving directory to create a staging account
+and its Apache password file. Set `staging_auth_file` in the staging `control/config.json` to
+the real password-file path under `/home/ACCOUNT/.htpasswds/`. Preserve cPanel's permissions so
+Apache can read that file. The staging prepare hook installs Basic authentication in the
+release's Apache configuration. Its only anonymous exception is `GET /api/health`, which
+the poller calls without credentials. Broad authentication at a parent of the document root
+can block that probe. The staging release adds `X-Robots-Tag: noindex, nofollow, noarchive`
+and a `robots.txt` that disallows crawling.
 
-1. Complete staging setup and take a verified backup. Deploy staging manually
-   once using the SSH guide, set the staging `robots.txt`, then check private
-   access, login, upload, reading, and mail isolation.
-2. Once this change reaches `develop`, verify that the push validates and
-   automatically deploys staging. Review the log for the validated SHA, backup,
-   migration and smoke results. Verify the serving site and check that cPanel
-   removed both directions of the runner's SSH exception.
-3. Configure and verify the production checkout and backup, then populate the
-   `production` environment before promoting `develop` to `main`. The first
-   push that puts this workflow on `main` can deploy automatically. Verify the
-   production SHA, retained chunks, HTTP checks and authenticated application
-   smoke tests after that release.
+## Prove the first release and enable cron
 
-## Deployment and recovery
+After push CI passes for the target branch, run the following using that target's root and PHP
+binary. Use staging first and repeat with production after the staging rollout succeeds.
 
-The frontend build and its SHA/site record come from the same validation run.
-The deployment checks all required settings, that record and GitHub's branch
-head before contacting O2Switch. Each deployment branch has one running deploy
-at a time. GitHub may replace a pending job, and newer runs leave an active
-deploy running. The server also takes a per-checkout lock.
+```bash
+root="$staging_root"
+"$php_bin" "$root/control/deploy.php" "$root/control/config.json" check
+bash "$root/control/run.sh" "$php_bin" deploy
+"$php_bin" "$root/control/deploy.php" "$root/control/config.json" status
+```
 
-The job temporarily whitelists the runner's IPv4 address. It records cleanup
-intent after checking that port 22 has no rule for that IP and before requesting
-an exception. If cPanel fails to confirm the add, the script checks the list
-again and stops before SSH. The cleanup step attempts both directions for that
-exact IP and port even after a deploy or smoke failure. The deploy and smoke
-step has 35 minutes, with a separate 4-minute cleanup limit within the 50-minute
-job. Runner loss, forced termination or a cPanel cleanup error can require
-manual cleanup. Check both directions for the IP printed in the log and
-inspect the temporary deployment directory if one was created.
+- Check that `current` points at the deployed SHA and HTTPS `GET /api/health?check=first`
+  returns HTTP 200, `{"status":"ok"}`, `Cache-Control: no-store` and the matching
+  `X-Release-Id`. Inspect private `logs/cron.log` and the release log if deployment fails.
+- On staging, verify anonymous `/`, `/api/public-config`, `/robots.txt` and a real
+  `/assets/…` response are HTTP 401 with the robots header. Repeat with the staging
+  credentials and check `robots.txt` disallows all crawlers. Verify the anonymous
+  health request still works.
+- Verify login, upload, reading, static asset URLs and that `/uploads/` cannot serve files
+  directly. Run `"$php_bin" "$root/current/bin/console" app:comic-formats:check`.
+  Verify the paired database and comic file backup can be restored on a disposable
+  installation with the matching application key.
 
-The server verifies the identity marker, runtime configuration and branch tip,
-then runs the database and uploads backup before changing the live checkout.
-It rechecks the branch tip after backup, installs the exact validated SHA,
-reapplies the canonical Apache rules and runs the same Composer, migrations,
-data upgrades and cache operations as the operator script. The frontend is
-installed from the validated build without requiring Node on O2Switch. New
-chunks arrive before the HTML switches, and superseded chunks remain available
-for the normal retention window. The smoke test checks the live JavaScript
-entry point and public API. The deploy is an in-place update and a failure
-after checkout may require operator recovery.
+Then enable polling and add the printed absolute command to cPanel cron **every minute**.
+Use one entry for each root and the PHP path for that site.
 
-For rollback, review the migrations first and prefer a validated revert on the
-deployment branch. Database and uploads restoration is an explicit recovery
-operation with the matching `APP_DATA_KEY`. For manual recovery see the SSH
-guide. Wait for automated deployment to finish before starting a manual one.
+```bash
+"$php_bin" "$root/control/deploy.php" "$root/control/config.json" enable
+printf '/bin/bash %s/control/run.sh %s poll\n' "$root" "$php_bin"
+```
 
-- [O2Switch SSH whitelist API](https://faq.o2switch.fr/cpanel/outils/exception-parefeu/)
-- [O2Switch cPanel API tokens](https://faq.o2switch.fr/cpanel/securite/token-api-cpanel/)
-- [O2Switch Directory Privacy](https://faq.o2switch.fr/cpanel/fichiers/protection-repertoire-web/)
-- [Manual SSH deployment](../SSH-deploy.md)
+Verify the first automatic release via status, the logs and the HTTPS release header.
+Schedule the separate [application maintenance jobs](host-maintenance.md) as well.
+
+## Backups, releases and recovery
+
+The preparation hook publishes one private snapshot under `shared/backups/` with the
+transactional SQL dump, uploads and quarantined originals before running Doctrine migrations
+and data upgrades. Unchanged files are hard-linked to the previous snapshot. Each successful
+backup keeps the latest three snapshots subject to a 30-day age cutoff. If you deliberately
+deleted every upload and verified the storage is correct, set `ALLOW_EMPTY_UPLOADS=1` for one
+deployment in `shared/.env.local` and remove it afterward. Maintain independent
+scheduled backups and test restores for low-deploy periods and host failures. A running
+application can change files and database rows during a snapshot. Pause writes for a
+coordinated cutover or recovery snapshot. In-progress upload chunks persist separately in
+`shared/upload-staging/`.
+
+A release retains hashed frontend assets originally shipped by prior retained releases at
+their existing URLs. Older tabs and tabs using newer chunks after a rollback may need a reload.
+Keep migrations compatible with the previous release. `rollback RELEASE_ID` verifies an earlier
+release and disables polling. Restore database and files explicitly if a schema change requires
+it. After a failed or interrupted deployment, inspect the active release and private logs, then
+use `retry` for a corrected attempt at the same SHA.
+
+To update the installed controller or hooks, disable polling, wait for the deployment to finish,
+update that target's checkout to a reviewed commit and rerun its installer. Check configuration
+and status before re-enabling. The pinned controller reports a skipped command when a deployment
+holds its lock, so confirm that `status` shows polling disabled before reinstalling controls.

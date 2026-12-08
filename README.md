@@ -35,7 +35,7 @@ Panel Page Flip is a self-hosted web application for managing and reading CBZ, C
 | Development | Docker Compose, Nginx, PHP-FPM, Mailpit, Adminer |
 | Testing | Vitest, PHPUnit, Symfony functional tests |
 
-Nginx serves the production React build and forwards `/api` requests to Symfony. The backend owns authentication, authorization, metadata, reading progress, archive processing, integrations, and file access. Uploaded comics remain outside the frontend build in `backend/public/uploads/`.
+Nginx serves the production React build and forwards `/api` requests to Symfony. The backend owns authentication, authorization, metadata, reading progress, archive processing, integrations, and file access. Uploaded comics remain outside the frontend build. O2Switch keeps originals and covers in private shared storage.
 
 ## Local development
 
@@ -265,7 +265,7 @@ run for anything to be deleted. A production instance needs these four:
 
 `app:dropbox-sync` is additionally needed only if the instance uses Dropbox
 imports. Crontab examples, and how to check the schedule is actually firing, are
-in [SSH-deploy.md §7](SSH-deploy.md#7-background-jobs-cron--systemd-timers).
+in [host maintenance](docs/host-maintenance.md).
 
 ## Testing and quality checks
 
@@ -335,11 +335,15 @@ policy.
 
 ### Continuous integration
 
-**Validate Application** runs the checks above on pull requests into `main`,
-`develop`, `feature/**`, `docs/**`, `fix/**` and `ci/**`. **Deploy O2Switch** runs
-the same checks on pushes to `main` and `develop` before deploying the frontend
-and backend together. **Scheduled Dependency Audit** runs separately each week.
-[O2Switch deployment setup and rollout](docs/continuous-deployment.md)
+`.github/workflows/build-frontend.yml` ("Validate Application") runs everything
+above on pull requests into `main`, `develop`, `feature/**`, `docs/**`, `fix/**`
+and `ci/**`, and on pushes to `main` and `develop`. A weekly
+`security-audit.yml` re-runs the frontend and backend dependency audits on their
+own schedule.
+
+CI validates releases and deliberately does not deploy them: frontend and
+backend must ship together through the backup-gated release scripts described
+under [Production deployment](#production-deployment).
 
 ## Dropbox integration
 
@@ -394,10 +398,10 @@ Before every production upgrade:
 
 Production releases are backup-gated and intentionally separate from CI:
 
-- [SSH deployment guide](SSH-deploy.md) — recommended for a server with SSH and Git access
+- [O2Switch deployment guide](docs/continuous-deployment.md) — staging and production host-pull setup
 - [FTP/FTPS deployment guide](deploy.md) — packaged releases for shared hosting
 
-The release tooling builds the React application, installs optimized production Composer dependencies, preserves the server's `backend/.env.local`, and excludes user uploads from deployment. The default server-local mode does not run `composer dump-env`; compiled dotenv remains an explicit opt-in for portable releases.
+O2Switch builds the frontend and backend together, links the shared runtime configuration and uses shared comic storage. The FTP tooling preserves the server's `backend/.env.local` and excludes uploads from the release. The default server-local mode does not run `composer dump-env`; compiled dotenv remains an explicit opt-in for portable releases.
 
 Do not deploy only `frontend/dist`: frontend and backend changes may depend on each other.
 
@@ -442,7 +446,7 @@ pair from `scripts/.env.deploy`. See
 ├── scripts/                 Release, deployment, backup, and server scripts
 ├── docker-compose.yml
 ├── deploy.md
-└── SSH-deploy.md
+└── docs/continuous-deployment.md
 ```
 
 ## Security notes
