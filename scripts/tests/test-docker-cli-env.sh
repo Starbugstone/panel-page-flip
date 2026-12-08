@@ -30,7 +30,10 @@ expect() {
   if "$@"; then ok "$description"; else not_ok "$failure"; fi
 }
 
-# Source the helper in a clean subshell and print what it left behind.
+# Source the helper in a clean subshell and print what it left behind. The
+# single-quoted scripts below are meant to expand in that child shell, where
+# $0 is the helper's path, not in this one.
+# shellcheck disable=SC2016
 run_helper() {
   env -i PATH="$PATH" HOME="$1" PPF_DOCKER_CONFIG_DIR="$2" ${3:+DOCKER_CONFIG="$3"} \
     bash -c '. "$0"; printf "%s\n" "$DOCKER_CONFIG"' "$helper"
@@ -83,6 +86,7 @@ fi
 # with the helper sourced. Skipped where Docker or Compose is not installed.
 if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
   cfg="$sandbox/cfg-real"
+  # shellcheck disable=SC2016 # expands in the child shell, as in run_helper
   if env -u DOCKER_CONFIG PPF_DOCKER_CONFIG_DIR="$cfg" \
       bash -c '. "$0" && docker compose version' "$helper" >/dev/null 2>&1; then
     ok "docker compose still runs with the helper sourced"
