@@ -5,8 +5,8 @@
  * either one: continuous mode needs a real scroller with real overflow, and the
  * page-turn case needs artwork that is genuinely taller than its viewport.
  *
- *   .claude/skills/browser-test/scripts/drive.sh \
- *     .claude/skills/browser-test/scripts/reader-zoom-regressions.mjs
+ *   .claude/skills/verify-panel-page-flip/scripts/drive.sh \
+ *     .claude/skills/verify-panel-page-flip/scripts/reader-zoom-regressions.mjs
  */
 import { chromium } from 'playwright';
 

@@ -39,6 +39,7 @@ lives in [`docs/`](docs/):
 | [development-tooling.md](docs/development-tooling.md) | Package manager, quality gates, Content-Security-Policy manifest, crawlable landing copy |
 | [demo-fixtures.md](docs/demo-fixtures.md) | Repeatable local multi-user data, credentials, generated demo comics, loading and reset behavior |
 | [local-docker-environment.md](docs/local-docker-environment.md) | Per-checkout Compose project, ports, container UID, worktree teardown |
+| [verify-panel-page-flip skill](.claude/skills/verify-panel-page-flip/SKILL.md) | Launching a checkout's stack and driving it in a browser to prove a change end to end; feature map in its `features/` |
 
 ## Current Implementation Status
 

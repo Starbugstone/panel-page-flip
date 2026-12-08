@@ -5,12 +5,23 @@
  * cannot judge: it lays nothing out and has no pointer model. Everything here
  * has unit tests as well; this is what proves those tests describe a browser.
  *
- *   .claude/skills/browser-test/scripts/drive.sh \
- *     .claude/skills/browser-test/scripts/mobile-reader.mjs
+ *   .claude/skills/verify-panel-page-flip/scripts/drive.sh \
+ *     .claude/skills/verify-panel-page-flip/scripts/mobile-reader.mjs
  */
 import { chromium } from 'playwright';
 
 const BASE = process.env.APP_BASE || 'http://nginx';
+// Fixture logins come from var/verify/accounts.env, which up.sh writes and
+// drive.sh loads. A literal password in a committed file is what secret
+// scanners exist to catch, and they are right to catch it.
+const USER_EMAIL = process.env.PPF_USER_EMAIL;
+const USER_PASSWORD = process.env.PPF_USER_PASSWORD;
+const ADMIN_EMAIL = process.env.PPF_ADMIN_EMAIL;
+const ADMIN_PASSWORD = process.env.PPF_ADMIN_PASSWORD;
+if (!USER_PASSWORD || !ADMIN_PASSWORD) {
+  console.error('Fixture credentials are not set. Run up.sh, then run this through drive.sh.');
+  process.exit(2);
+}
 const RUN = Date.now().toString(36).slice(-5);
 const SHOTS = '/out';
 const errors = [];
@@ -126,7 +137,7 @@ async function login(email, password) {
 
 try {
   step('1. Log in and upload a comic for this run');
-  await login('navtest@example.com', 'NavTest123!');
+  await login(USER_EMAIL, USER_PASSWORD);
   ok('logged in');
 
   // The account survives between runs, so its reader preferences do too. Start

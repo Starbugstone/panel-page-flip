@@ -124,3 +124,12 @@ UID-matching above has nothing to attach to. A Windows-side checkout of this
 repo opened through Docker Desktop is a separate machine as far as Compose is
 concerned; if one has ever run this stack, check `docker compose ls -a` for a
 project whose config path is a `D:\...` string and remove it with `dev-gc.sh`.
+
+The Docker credential helper fails under WSL here with `error getting
+credentials`, so `dev-down.sh`, `dev-gc.sh`, `fix-ownership.sh` and the
+verification skill's scripts source `scripts/docker-cli-env.sh`. It points
+`DOCKER_CONFIG` at `/tmp/ppf-dockercfg`, whose `config.json` names no helper,
+and links `~/.docker/cli-plugins` into it: without that link a Compose
+installed as a user CLI plugin disappears, and every `docker compose` call in
+those scripts fails with `unknown shorthand flag: 'd'`. A `DOCKER_CONFIG` you
+export yourself is left alone. `scripts/tests/test-docker-cli-env.sh` covers it.

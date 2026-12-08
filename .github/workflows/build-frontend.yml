@@ -85,7 +85,7 @@ jobs:
 
       - name: Check shell scripts
         working-directory: .
-        run: shellcheck scripts/*.sh scripts/server/*.sh scripts/comic-conversion/*.sh scripts/comic-conversion/tests/*.sh scripts/tests/*.sh
+        run: shellcheck scripts/*.sh scripts/server/*.sh scripts/comic-conversion/*.sh scripts/comic-conversion/tests/*.sh scripts/tests/*.sh .claude/skills/verify-panel-page-flip/scripts/*.sh
 
       - name: Test Unix conversion tool
         working-directory: .
@@ -94,6 +94,10 @@ jobs:
       - name: Test deployment scripts
         working-directory: .
         run: scripts/tests/test-deploy-scripts.sh
+
+      - name: Test local Docker CLI helper
+        working-directory: .
+        run: scripts/tests/test-docker-cli-env.sh
 
       - name: Build production frontend
         run: npm run build

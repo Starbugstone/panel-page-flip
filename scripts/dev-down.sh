@@ -13,10 +13,9 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
-# The Docker credential helper is broken under WSL here; an empty config skips it.
-export DOCKER_CONFIG="${DOCKER_CONFIG:-/tmp/ppf-dockercfg}"
-mkdir -p "$DOCKER_CONFIG"
-[ -f "$DOCKER_CONFIG/config.json" ] || printf '{}' > "$DOCKER_CONFIG/config.json"
+# Keeps `docker compose` working around the WSL credential helper; see the file.
+# shellcheck source=scripts/docker-cli-env.sh
+. "$REPO_ROOT/scripts/docker-cli-env.sh"
 
 VOLUMES="-v"
 if [ "${1:-}" = "--keep-data" ]; then

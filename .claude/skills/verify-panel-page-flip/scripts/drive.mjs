@@ -2,6 +2,17 @@ import { chromium } from 'playwright';
 import fs from 'node:fs';
 
 const BASE = process.env.APP_BASE || 'http://nginx';
+// Fixture logins come from var/verify/accounts.env, which up.sh writes and
+// drive.sh loads. A literal password in a committed file is what secret
+// scanners exist to catch, and they are right to catch it.
+const USER_EMAIL = process.env.PPF_USER_EMAIL;
+const USER_PASSWORD = process.env.PPF_USER_PASSWORD;
+const ADMIN_EMAIL = process.env.PPF_ADMIN_EMAIL;
+const ADMIN_PASSWORD = process.env.PPF_ADMIN_PASSWORD;
+if (!USER_PASSWORD || !ADMIN_PASSWORD) {
+  console.error('Fixture credentials are not set. Run up.sh, then run this through drive.sh.');
+  process.exit(2);
+}
 // Comics accumulate across runs, so this run's uploads are tagged and only
 // those are driven. Re-running otherwise tests whichever comic sorted first.
 const RUN = Date.now().toString(36).slice(-5);
@@ -49,7 +60,7 @@ async function login(email, password) {
 try {
   // ---------- 1. Admin enables PDF (PR #103 admin surface) ----------
   step('1. Admin login + enable PDF format');
-  await login('navadmin@example.com', 'NavAdmin123!');
+  await login(ADMIN_EMAIL, ADMIN_PASSWORD);
   ok('admin logged in');
   await page.goto(`${BASE}/admin`, { waitUntil: 'domcontentloaded' });
   await page.waitForTimeout(1500);
@@ -94,7 +105,7 @@ try {
   const logout = page.getByRole('button', { name: /logout/i }).or(page.getByRole('link', { name: /logout/i }));
   if (await logout.count()) { await logout.first().click().catch(() => {}); await page.waitForTimeout(1500); }
   await ctx.clearCookies();
-  await login('navtest@example.com', 'NavTest123!');
+  await login(USER_EMAIL, USER_PASSWORD);
   ok('user logged in');
 
   // Reader preferences are saved per account and outlive the run that set
