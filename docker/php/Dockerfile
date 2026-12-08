@@ -2,6 +2,10 @@ ARG PHP_VERSION=8.2
 
 FROM php:${PHP_VERSION}-fpm
 
+# Every RUN below goes through bash with pipefail, so a failed download piped
+# into a shell (the Symfony CLI setup) fails the build instead of passing.
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
 # Install system dependencies
 RUN apt-get update && apt-get install -y \
     git \
@@ -30,7 +34,7 @@ RUN apt-get update && apt-get install -y \
 # stored in or write the one they are delivered as.
 RUN docker-php-ext-configure intl \
     && docker-php-ext-configure gd --with-jpeg --with-webp --with-freetype \
-    && docker-php-ext-install -j$(nproc) \
+    && docker-php-ext-install -j"$(nproc)" \
         pdo_mysql \
         mysqli \
         intl \
@@ -83,7 +87,7 @@ RUN if getent group ${HOST_GID} >/dev/null; then \
  && if getent passwd ${HOST_UID} >/dev/null; then \
       usermod -l www -d /home/www -m -g www "$(getent passwd ${HOST_UID} | cut -d: -f1)"; \
     else \
-      useradd -u ${HOST_UID} -ms /bin/bash -g www www; \
+      useradd -l -u ${HOST_UID} -ms /bin/bash -g www www; \
     fi
 
 # php-fpm's pool user. Honoured when the master starts as root; ignored with a
