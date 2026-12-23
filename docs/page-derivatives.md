@@ -100,7 +100,9 @@ contract for thumbnails.
 
 Derivatives live under `var/page-cache/{comicId}/`, deliberately outside the web
 root: they come from comics whose access is checked on every request, so they
-must never be reachable by guessing a URL.
+must never be reachable by guessing a URL. On O2Switch that directory links to
+`shared/page-cache/`, so releases share one cache and a deletion reaches all of
+it. See [continuous deployment](continuous-deployment.md#backups-releases-and-recovery).
 
 A cache entry is keyed by comic, logical page, variant and a fingerprint of the
 source's path, modification time, size and the pipeline's render version.

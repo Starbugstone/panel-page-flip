@@ -136,6 +136,13 @@ application can change files and database rows during a snapshot. Pause writes f
 coordinated cutover or recovery snapshot. In-progress upload chunks persist separately in
 `shared/upload-staging/`.
 
+Generated page images live in `shared/page-cache/`, which every release links as
+`var/page-cache`. Deleting a comic therefore removes its images for all retained releases, and
+a deployment keeps the warm cache. The cache can be rebuilt, so snapshots leave it out.
+Releases prepared by hooks that predate this keep a private `var/page-cache` until they are
+pruned. After updating the hooks and deploying once, delete that directory from the older
+releases under `releases/`. [Page cache](page-derivatives.md#cache-and-invalidation).
+
 A release retains hashed frontend assets originally shipped by prior retained releases at
 their existing URLs. Older tabs and tabs using newer chunks after a rollback may need a reload.
 Keep migrations compatible with the previous release. `rollback RELEASE_ID` verifies an earlier
