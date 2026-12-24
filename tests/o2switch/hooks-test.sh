@@ -150,7 +150,11 @@ ENV
   cmp "$root/shared/uploads/comics/1/book.cbz" "${snapshots[0]}/uploads/comics/1/book.cbz"
   cmp "$root/shared/quarantine/comics/book.cbz" "${snapshots[0]}/quarantine/comics/book.cbz"
   [[ $(readlink "$release/.env.local") == "$root/shared/.env.local" ]]
-  [[ $(readlink "$release/var/quarantine") == "$root/shared/quarantine" ]]
+  for directory in quarantine upload-staging log page-cache; do
+    [[ $(readlink "$release/var/$directory") == "$root/shared/$directory" ]]
+  done
+  # Generated pages are rebuildable, so they stay out of the private snapshots.
+  [[ ! -e "${snapshots[0]}/page-cache" ]]
   [[ ! -e "$release/public/uploads" && -f "$release/public/assets/Page-old.js" ]]
   [[ ! -e "$release/public/assets/Page-expired.js" ]]
   if [[ "$target" == preprod ]]; then

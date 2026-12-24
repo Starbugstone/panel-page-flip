@@ -12,8 +12,10 @@ fail() { printf '%s\n' "$*" >&2; exit 1; }
   fail 'Provide a real shared/.env.local with mode 600.'
 [[ -d "$shared/uploads/comics" && ! -L "$shared/uploads" && ! -L "$shared/uploads/comics" ]] ||
   fail 'Create or import the target directory shared/uploads/comics before deploying.'
-mkdir -p "$release/var" "$shared/quarantine" "$shared/upload-staging" "$shared/log"
-for directory in quarantine upload-staging log; do
+mkdir -p "$release/var" "$shared/quarantine" "$shared/upload-staging" "$shared/log" "$shared/page-cache"
+# Share page-cache so deleting a comic removes its page images everywhere. A
+# cache per release would leave copies behind in the retained older releases.
+for directory in quarantine upload-staging log page-cache; do
   [[ ! -L "$shared/$directory" ]] || fail "Refusing symlinked shared $directory."
   ln -s "$shared/$directory" "$release/var/$directory"
 done
