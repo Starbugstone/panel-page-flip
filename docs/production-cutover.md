@@ -88,11 +88,14 @@ copy_files() {
     && (cd "$2" && sha256sum --quiet -c "$save/uploads.sha256") && echo "files verified"
 }
 
-# List comics in the live database whose file is absent from the new site.
+# List comics in the live database whose file is absent from the new site. Older comics can be
+# stored in either of the other two places, as in ComicService::findComicSource().
 missing_files() {
+  local dir=$root/shared/uploads/comics owner file id
   mariadb --defaults-file="$save/live.cnf" -N "$live_db" -e 'SELECT owner_id, file_path, id FROM comic' \
     | while IFS=$'\t' read -r owner file id; do
-        [ -f "$root/shared/uploads/comics/$owner/$file" ] || echo "comic $id has no file"
+        [ -f "$dir/$owner/$file" ] || [ -f "$dir/$owner/${file##*/}" ] || [ -f "$dir/$file" ] \
+          || echo "comic $id has no file"
       done && echo "comics checked"
 }
 ```
@@ -243,6 +246,16 @@ missing_files() {
    `$root/current/public`. Keep the domain's PHP version. Wait until `curl -s "$site/"` shows
    “Awaiting first deployment”; deploying earlier fails the health check.
 
+   **If this is a second attempt**, `$root/current` is the release from the first one, not the
+   placeholder. Before switching the document root, freeze it:
+
+   ```bash
+   previous=$(readlink -f "$root/current"); freeze "$previous/public" "$save/htaccess.new"
+   ```
+
+   Then switch, wait until the site answers 503, and in place of step 4 run the
+   [`control retry` block](#restore-damaged-data).
+
 4. **Deploy once by hand.**
 
    ```bash
@@ -329,28 +342,35 @@ differ: check their migrations first.
 Always restore the database **and** the files from the same snapshot. Restoring only one leaves
 comics without files or files without comics. Everything written after that snapshot is lost.
 
-The frozen copy is consistent. The snapshots in `$root/shared/backups/` are newer, but each was taken
-while the site was running: a comic deleted at that moment can come back without its file. The last
-command lists such comics; delete them in the application.
+The frozen copy is consistent. A snapshot in `$root/shared/backups/` is newer only if the time in its
+name is later than the frozen copy's; the ones from the preparation are older. Each was taken while
+the site was running, so a comic deleted at that moment can come back without its file. The last
+command lists such comics. Delete one only after confirming that it does not open in the application.
 
-Remove the poller and the application's cron jobs in cPanel. Then, on the new site:
+If `$save/live.cnf` was deleted, recreate it first (Prepare, step 6). Remove the poller and the
+application's cron jobs in cPanel. Then, on the new site:
 
 ```bash
 snapshot=REPLACE
-damaged=$(readlink -f "$root/current")
-control disable && freeze "$damaged/public" "$save/htaccess.new" && wait_for_writers \
+previous=$(readlink -f "$root/current")
+control disable && freeze "$previous/public" "$save/htaccess.new" && wait_for_writers \
   && restore_database "$save/live.cnf" "$live_db" "$snapshot" \
   && copy_files "$snapshot/uploads" "$root/shared/uploads" \
   && rsync -ac --delete "$snapshot/quarantine/" "$root/shared/quarantine/" \
   && echo "data restored"
 ```
 
+To cancel while it is still waiting for writers, reopen the site with
+`cp -p "$save/htaccess.new" "$previous/public/.htaccess" && rm "$save/htaccess.new"`, then restore the
+cron jobs and run `control enable`. Once the database restore has started, finish it.
+
 Only after `data restored`, build and open a new release. This applies any migration newer than the
 snapshot:
 
 ```bash
-control retry && [ "$(readlink -f "$root/current")" != "$damaged" ] \
-  && { [ ! -d "$damaged" ] || cp -p "$save/htaccess.new" "$damaged/public/.htaccess"; } \
+previous=$(readlink -f "$root/current")
+control retry && [ "$(readlink -f "$root/current")" != "$previous" ] \
+  && { [ ! -d "$previous" ] || cp -p "$save/htaccess.new" "$previous/public/.htaccess"; } \
   && rm "$save/htaccess.new" \
   && echo "restored release is live" && missing_files
 ```
@@ -362,5 +382,5 @@ Without `restored release is live`, the site is still frozen. If it was waiting 
 ## Clean up
 
 Keep the old site and `$save` until at least one automatic deployment has worked and an
-independent backup includes the new location. Then delete `$save/live.cnf` and
-`$save/restore.cnf`, and archive or remove the old directory.
+independent backup includes the new location. Then delete `$save/live.cnf`, `$save/restore.cnf` and
+every `$save/frozen-*`, which hold all accounts and comics, and archive or remove the old directory.
