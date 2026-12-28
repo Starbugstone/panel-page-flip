@@ -1,0 +1,32 @@
+name: Dependency Review
+
+# Fails a pull request that adds or upgrades to a dependency with a published
+# advisory, before it lands. The scheduled audit and the audit steps in
+# Validate Application catch advisories published later, against what is
+# already locked.
+on:
+  pull_request:
+    branches: [main, develop, 'feature/**', 'docs/**', 'fix/**', 'ci/**']
+
+permissions:
+  contents: read
+
+jobs:
+  dependency-review:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # Same bar as `npm run audit:production` and `composer audit --no-dev`:
+      # an advisory of any severity in a runtime dependency blocks, and
+      # development-only packages are not checked, matching the audit policy
+      # in docs/development-tooling.md.
+      - name: Review dependency changes
+        uses: actions/dependency-review-action@v5
+        with:
+          fail-on-severity: low
+          fail-on-scopes: runtime

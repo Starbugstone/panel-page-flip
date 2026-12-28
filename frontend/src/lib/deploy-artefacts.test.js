@@ -289,19 +289,17 @@ describe("the local Docker environment", () => {
 
 describe("deployments and the host's runtime configuration", () => {
   const ftp = read("scripts/deploy-ftp.sh");
-  const ssh = read("scripts/deploy-ssh.sh");
   const build = read("scripts/build-release.sh");
   const deployExample = read("scripts/.env.deploy.example");
-  const serverInstaller = read("scripts/server/server-install.sh");
+  const maintenance = read("docs/host-maintenance.md");
 
   /**
    * `backend/.env.local` is the supported production source of truth and is
-   * never in the release. An FTP mirror or an rsync `--delete-after` that did
+   * never in the release. An FTP mirror that did
    * not skip it would take the installation's configuration with it.
    */
   it.each([
     ["scripts/deploy-ftp.sh", ftp, '--exclude-glob ".env.local"'],
-    ["scripts/deploy-ssh.sh", ssh, "--exclude='backend/.env.local'"],
   ])("%s never overwrites or deletes the server's .env.local", (_path, source, exclusion) => {
     expect(source).toContain(exclusion);
   });
@@ -313,7 +311,6 @@ describe("deployments and the host's runtime configuration", () => {
    */
   it.each([
     ["scripts/deploy-ftp.sh", ftp],
-    ["scripts/deploy-ssh.sh", ssh],
   ])("%s only protects .env.local.php when the release does not carry one", (_path, source) => {
     const serverLocalOnly = source.match(/!= "compiled" \]; then\n([\s\S]*?)\n\s*fi/)?.[1] ?? "";
     const exclusions = (text) => text.split("\n").filter((line) => /exclude.*\.env\.local\.php/.test(line));
@@ -329,15 +326,14 @@ describe("deployments and the host's runtime configuration", () => {
     }
   });
 
-  it("schedules every required retention command in the server installer", () => {
+  it("documents every required production retention command", () => {
     for (const command of [
       "app:cleanup-personal-data",
       "app:cleanup-expired-shares",
       "app:cleanup-content-reports",
       "app:cleanup-logs",
     ]) {
-      expect(serverInstaller).toContain(command);
+      expect(maintenance).toContain(command);
     }
-    expect(serverInstaller).toContain("without these four");
   });
 });

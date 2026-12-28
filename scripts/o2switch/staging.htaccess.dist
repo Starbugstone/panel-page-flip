@@ -1,0 +1,11 @@
+
+# The host poller probes only this read-only route, without credentials.
+# THE_REQUEST keeps the same decision when Symfony's front controller rewrites it.
+AuthType Basic
+AuthName "Panel Page Flip staging"
+AuthUserFile "@STAGING_PASSWORD_FILE@"
+<RequireAny>
+    Require expr "%{THE_REQUEST} =~ m#^GET /api/health(?:[?][^ ]*)? HTTP/[0-9.]+$#"
+    Require valid-user
+</RequireAny>
+Header always set X-Robots-Tag "noindex, nofollow, noarchive"

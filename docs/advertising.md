@@ -28,7 +28,7 @@ The supported O2Switch/default deployment mode keeps production settings in:
 backend/.env.local
 ```
 
-That file is ignored by Git and excluded by both FTP and rsync deployment. A
+That file is ignored by Git and excluded by FTP deployment. On O2Switch, set the switches in `shared/.env.local`, which is linked into each release. A
 release does not overwrite or delete it. `scripts/build-release.sh` defaults to
 `DEPLOY_CONFIG_MODE=server-local`, uses disposable build-only values, ships no
 runtime dotenv file, and does not run `composer dump-env prod`. Advertising

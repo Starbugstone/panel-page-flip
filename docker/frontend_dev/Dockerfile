@@ -1,6 +1,10 @@
 ARG NODE_VERSION=22
 FROM node:${NODE_VERSION}-alpine
 
+# pipefail, so a failed getent in the pipes below fails the build rather than
+# handing an empty name to groupmod/usermod. Alpine's /bin/sh is busybox ash.
+SHELL ["/bin/ash", "-o", "pipefail", "-c"]
+
 # Vite runs against a bind mount of ./frontend, so it writes package-lock.json
 # updates and any generated file straight into the host checkout. Running as
 # root leaves those root-owned and unfixable from the host.

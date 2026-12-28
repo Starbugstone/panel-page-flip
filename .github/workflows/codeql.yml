@@ -1,0 +1,58 @@
+name: CodeQL
+
+# Static security analysis. Findings appear under Security → Code scanning and
+# as annotations on the pull request that introduces them.
+#
+# CodeQL covers the React frontend and the Node scripts (javascript-typescript)
+# and this repository's workflows (actions). It has no PHP extractor: the
+# backend's static analysis is PHPStan, in Validate Application.
+on:
+  # Same bases as Validate Application, so stacked PRs are scanned too.
+  pull_request:
+    branches: [main, develop, 'feature/**', 'docs/**', 'fix/**', 'ci/**']
+  push:
+    branches: [main, develop]
+  # New queries ship with CodeQL releases; a weekly run applies them to code
+  # that has not changed.
+  schedule:
+    - cron: '41 3 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: codeql-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  analyze:
+    name: Analyze (${{ matrix.language }})
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [javascript-typescript, actions]
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Initialise CodeQL
+        uses: github/codeql-action/init@v4
+        with:
+          languages: ${{ matrix.language }}
+          # Neither language needs a build; CodeQL reads the source directly.
+          build-mode: none
+          queries: security-extended
+
+      - name: Analyse
+        uses: github/codeql-action/analyze@v4
+        with:
+          category: /language:${{ matrix.language }}

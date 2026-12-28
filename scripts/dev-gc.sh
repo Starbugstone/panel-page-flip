@@ -11,9 +11,9 @@
 #   dev-gc.sh --prune  remove it
 set -euo pipefail
 
-export DOCKER_CONFIG="${DOCKER_CONFIG:-/tmp/ppf-dockercfg}"
-mkdir -p "$DOCKER_CONFIG"
-[ -f "$DOCKER_CONFIG/config.json" ] || printf '{}' > "$DOCKER_CONFIG/config.json"
+# Keeps `docker compose` working around the WSL credential helper; see the file.
+# shellcheck source=scripts/docker-cli-env.sh
+. "$(dirname "${BASH_SOURCE[0]}")/docker-cli-env.sh"
 
 PRUNE=0
 [ "${1:-}" = "--prune" ] && PRUNE=1

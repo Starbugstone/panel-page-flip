@@ -39,6 +39,7 @@ lives in [`docs/`](docs/):
 | [development-tooling.md](docs/development-tooling.md) | Package manager, quality gates, Content-Security-Policy manifest, crawlable landing copy |
 | [demo-fixtures.md](docs/demo-fixtures.md) | Repeatable local multi-user data, credentials, generated demo comics, loading and reset behavior |
 | [local-docker-environment.md](docs/local-docker-environment.md) | Per-checkout Compose project, ports, container UID, worktree teardown |
+| [verify-panel-page-flip skill](.claude/skills/verify-panel-page-flip/SKILL.md) | Launching a checkout's stack and driving it in a browser to prove a change end to end; feature map in its `features/` |
 
 ## Current Implementation Status
 
@@ -102,18 +103,18 @@ lives in [`docs/`](docs/):
 - **CreateUserCommand**: Creates regular users after applying the shared password policy (`app:create-user`)
 - **CreateAdminUserCommand**: Creates admin users after applying the shared password policy (`app:create-admin-user`)
 - **ImportComicsCommand**: Imports comics from a directory (`app:import-comics`)
-- **CleanupComicsCommand**: Cleans up orphaned comic files and cover images (`app:cleanup-comics`)
+- **CleanupComicsCommand**: Moves orphaned comic files and cover images to quarantine, for 7 days (`app:cleanup-comics`)
 - **SetupUploadDirectoriesCommand**: Sets up necessary directories for uploads (`app:setup-upload-directories`)
 - **TestApiEndpointsCommand**: Tests API endpoints for registration and login (`app:test-api-endpoints`)
 - **DropboxSyncCommand**: Syncs comics from Dropbox for all connected users (`app:dropbox-sync`)
 - **CleanupLogsCommand**: Deletes daily log files past their retention period (`app:cleanup-logs`)
-- **CleanupPersonalDataCommand**: Removes expired audit rows, spent tokens and unverified accounts (`app:cleanup-personal-data`)
+- **CleanupPersonalDataCommand**: Removes expired audit rows, spent tokens, accounts still unverified when it reaches them, quarantined files past retention and abandoned staged uploads (`app:cleanup-personal-data`)
 - **CleanupExpiredSharesCommand**: Removes unanswered invitations, long-dead sharing codes and long-revoked shares (`app:cleanup-expired-shares`)
 - **CleanupContentReportsCommand**: Removes closed/rejected reports past retention, never one on legal hold (`app:cleanup-content-reports`)
 - **ComicFormatsCheckCommand**: Reports which source formats this host can actually serve, and exits non-zero when an enabled one is unserviceable (`app:comic-formats:check`)
 - **PruneComicPagesCommand**: Drops generated page derivatives from the cache (`app:comic-pages:prune`)
 - **BackfillComicFileSizeCommand**: Fills `Comic.fileSize` for comics uploaded before quotas existed (`app:backfill-comic-file-size`)
-- **MigrateDropboxTokensCommand**: Re-encrypts legacy plaintext Dropbox tokens under `APP_DATA_KEY` (`app:migrate-dropbox-tokens`)
+- **MigrateDropboxTokensCommand**: Encrypts Dropbox tokens still stored as plaintext under `APP_DATA_KEY` (`app:migrate-dropbox-tokens`)
 - **ResetUserPasswordCommand**: Sets an account's password from the console after applying the shared password policy (`app:reset-user-password`)
 - **TestEmailVerificationCommand**: Exercises the email-verification flow (`app:test-email-verification`)
 - **TestMailCommand**: Sends one test message through the configured mailer (`app:test-mail`)
@@ -223,7 +224,8 @@ the row, enforced by a unique index on `(comic_id, recipient_email_normalized)`.
   explicitContentSnapshot**: refreshed whenever an invitation is issued, so a
   tombstone can still name what it was — and still know that what it names was
   18+, which is why deleting a comic cannot leak the title an unconfirmed age
-  gate was holding back
+  gate was holding back. The owner's name falls back to `@username`, never to the
+  address: recipients and invitation-link previews both read this snapshot
 - **senderResponsibilityAcceptedAt / adultConfirmedAt**: the two acknowledgements
   this relationship records, both server-generated. See
   [Explicit content and the 18+ gate](#explicit-content-and-the-18-gate)
@@ -243,7 +245,11 @@ the people who lost access, so `findAllForOwner()` excludes it and the comic
 leaves the owner's **Shared by me** list completely — they caused the deletion,
 were warned about its reach beforehand, and have nothing left to manage. The
 personal-data export uses `findAllForOwnerIncludingTombstones()` instead,
-because an export describes what is stored rather than what a page shows.
+because an export describes what is stored rather than what a page shows. What
+it says about a share still comes from `ComicShareSerializer`, so it withholds what
+the Sharing page withholds: a recipient's address the owner was never given, and
+the id and title of a comic the recipient has not passed the age gate for. The
+same gate covers that comic's reading progress and folder placement.
 
 For the same reason, re-inviting somebody after a deletion starts a *fresh*
 relationship rather than resurrecting the tombstone: re-pointing it at a
@@ -373,7 +379,7 @@ a queue adds is automatic retry and a response that does not wait on SMTP.
 
 `SHARE_NOTIFICATION_TRANSPORT_DSN` switches it, once
 `messenger:consume share_notifications` is actually running — see
-[SSH-deploy.md §7.3](SSH-deploy.md#73-symfony-messenger-consumer--optional).
+[host maintenance](docs/host-maintenance.md#symfony-messenger-consumer).
 Tests pin the transport to `sync://` so they exercise the handler whichever way
 an installation is configured.
 
@@ -405,6 +411,13 @@ ordinary `ComicShare` per comic, each accepted, expired and withdrawn on its
 own; a comic added to the folder afterwards is not shared by it. Nothing about
 the folder survives into the relationships, and the recipient never sees the
 owner's tree — they file what they accept wherever they like.
+
+The emailed link is one token anchored to one of those grants, and it answers for
+every grant still on offer. Withdrawing the anchor, by revocation, by deleting its
+comic or from the admin table, moves the token to another pending grant
+(`ComicShareService::passInvitationLinkOn()`), and the link dies only with the
+last of them. A withdrawn grant also leaves the link's preview, so its age gate
+does not stand in front of the comics that remain.
 
 | Rule | Value | Why |
 |---|---|---|
@@ -768,6 +781,17 @@ somebody who has no use of their own. Judging the count first hands a `404` to
 the one person who definitely redeemed the code successfully, which is what a
 double-click on a one-use code looks like from the inside.
 
+A replay only reports. It changes no share, so it cannot reopen one the owner
+revoked or recreate one whose record was deleted; a comic the account no longer
+has comes back as `no_longer_held` and counts as neither claimed nor held.
+
+**A revocation outranks any older code.** A first redemption of a different code
+that was minted before the owner revoked this recipient is refused with a `409`,
+and spends no use. A code minted after the revocation is a fresh offer and may
+reopen the row. The rule reads the revoked row, so it stops applying once that
+row is deleted from either side's history or by the retention sweep; an owner who
+wants an older code dead for good withdraws it.
+
 **Overlap is ordinary.** A recipient who already holds part of a group keeps
 those relationships and gains the missing ones, and the response distinguishes
 what was newly added from what was already theirs.
@@ -777,7 +801,7 @@ is kept for **30 days past its expiry** and then deleted by
 `app:cleanup-expired-shares`, alongside the expired invitations that command
 already sweeps. That command has to be **scheduled on the server**; nothing runs
 it on its own, and an instance without the cron keeps every dead code for ever
-(see [SSH-deploy.md §7](SSH-deploy.md#7-background-jobs-cron--systemd-timers)).
+(see [host maintenance](docs/host-maintenance.md)).
 An administrator can run the same sweep by hand from **Admin → Sharing codes**,
 which is a fallback for a broken cron rather than a substitute for one. It cannot be redeemed again the moment it dies, so keeping it is
 not a risk; but its owner is still asking how many people took it up and which
@@ -790,7 +814,7 @@ are ordinary relationships and outlive it entirely.
 |---|---|
 | `POST /api/shares/comic-codes` | mint a `C-` over exactly one comic the owner may share |
 | `POST /api/shares/group-codes` | mint a `G-` over a package of 2–20 |
-| `GET /api/shares/content-codes` | list codes handed out, live and dead — never the codes themselves |
+| `GET /api/shares/content-codes` | list every outstanding code and the newest 30 dead ones — never the codes themselves |
 | `GET /api/shares/content-codes/{id}/reveal` | let the owner read one code again; rate-limited, audited, and available for dead codes where an encrypted copy exists |
 | `DELETE /api/shares/content-codes/{id}` | withdraw one |
 | `POST /api/shares/content-codes/redeem` | redeem either kind; the prefix decides |
@@ -1454,8 +1478,9 @@ composer dump-autoload
 
 **Login rate limiting**: `POST /api/login` allows five attempts per fifteen
 minutes. It is controlled by `LOGIN_RATE_LIMIT_ENABLED`, which is on unless set
-to `0` — the committed `backend/.env` sets `0` because development signs the
-same accounts in repeatedly from one Docker IP. It is deliberately its own
+to `0` — the committed `backend/.env` sets `1`, and only `backend/.env.dev` and
+`backend/.env.test` set `0`, because development and the test suite sign the
+same accounts in repeatedly from one address. It is deliberately its own
 setting rather than a reading of `APP_ENV`: a staging host is reachable from the
 internet whatever it calls its environment. If a login appears to hang locally,
 clear the bucket with
@@ -1613,7 +1638,11 @@ documented in their own pages under `docs/`.
   `IS_AUTHENTICATED_FULLY`; refreshes the session and returns the user.
 - `POST /api/forgot-password` - Request a password reset email
 - `GET /api/reset-password/validate/{token}` - Validate a password reset token
-- `POST /api/reset-password/reset/{token}` - Reset password with a valid token
+- `POST /api/reset-password/reset/{token}` - Reset password with a valid token.
+  Every password change revokes all of the account's outstanding reset links in
+  the same transaction: this route, an administrator's `PUT /api/users/{id}`, and
+  `app:reset-user-password`. Accounts other than administrators have no signed-in
+  password form, so this route is also how they change their own.
 
 #### Comics
 - `GET /api/comics` - Get all comics for the current user
@@ -1730,7 +1759,7 @@ left in the failure transport for an operator to read.
 
 Switch it to `doctrine://default?auto_setup=0` once
 `messenger:consume share_notifications` runs as a service — see
-[SSH-deploy.md §7.3](SSH-deploy.md#73-symfony-messenger-consumer--optional).
+[host maintenance](docs/host-maintenance.md#symfony-messenger-consumer).
 Tests pin both transports to `sync://` so the handler runs inline regardless.
 
 #### Debugging Email Issues
@@ -2058,55 +2087,24 @@ Both are documented in
 
 ## Production Deployment
 
-### CI does not deploy
+### O2Switch host-pull deployment
 
-`.github/workflows/build-frontend.yml` is named **Validate Application** and is
-exactly that. It builds, lints, tests and audits both halves of the application
-on pull requests into `main`, `develop`, `feature/**`, `docs/**`, `fix/**` and
-`ci/**`, and on pushes to `main` and `develop`. It uploads the frontend build as
-an artifact and stops there.
+**Validate Application** builds, lints, tests and audits pull requests and pushes to
+`main` and `develop`. Separate O2Switch cron jobs build a checked commit from
+`develop` for staging and from `main` for production. The host backs up the database
+and uploads before migrations and verifies the new release over HTTPS before keeping it
+active. See the [installation and rollout guide](docs/continuous-deployment.md) and the one-time
+[production cutover runbook](docs/production-cutover.md).
 
-This is deliberate, and the workflow says so at the bottom of the file: frontend
-and backend changes can depend on each other, so they ship together through the
-backup-gated release scripts rather than one half being FTP'd on merge. An
-earlier version of this project did deploy the frontend automatically, and
-`deploy.md` still carries the lessons from what that cost.
-
-### How a release actually goes out
-
-Two supported paths, both driven from `scripts/` and both gated on a verified
-backup:
-
-| Path | Guide | Use when |
-|---|---|---|
-| SSH + Git | [SSH-deploy.md](SSH-deploy.md) | The server has SSH and Git access — a VPS |
-| FTP/FTPS packages | [deploy.md](deploy.md) | Shared hosting with no shell |
-
-The scripts are `build-release.sh`, `deploy-ssh.sh`, `deploy-ftp.sh` and
-`post-deploy.sh`, with `scripts/server/` holding the install and backup helpers.
-They build the React application, install optimized production Composer
-dependencies, leave the host's `backend/.env.local` alone, and exclude
-`public/uploads/` from every transfer.
-
-Deployment configuration lives in `scripts/.env.deploy`, which is gitignored and
-never committed. The variables it holds — `DEPLOY_CONFIG_MODE`, `PROD_*`, `SSH_*`, `FTP_*` and
-`POST_DEPLOY_TOKEN` — are documented in the two guides above rather than
-duplicated here, because they are the thing most likely to drift.
-
-Runtime configuration is a deployment-mode decision. The default
-`DEPLOY_CONFIG_MODE=server-local` ships no dotenv file at all and reads the
-host's ignored `backend/.env.local`, so advertising is switched on there and
-`PROD_ADSENSE_*` in `scripts/.env.deploy` is not consulted. The opt-in
-`compiled` mode runs `composer dump-env prod` and bakes `PROD_*` into
-`backend/.env.local.php`, which Symfony then reads *instead of* `.env.local` —
-later edits to that file change nothing until the compiled one is regenerated or
-removed. See the production checklist in
-[docs/advertising.md](docs/advertising.md).
+For hosts without a shell, the [FTP/FTPS package guide](deploy.md) covers the manual
+release scripts and their independent database and files backup gate. Its deployment
+configuration lives in the ignored `scripts/.env.deploy`. Host-pull configuration lives
+in each target's private `control/config.json` and `shared/.env.local`.
 
 ### Before every release
 
 1. Verify a current database backup.
-2. Verify a current `backend/public/uploads/` backup.
+2. Verify a current backup of the target’s comic files.
 3. Confirm the backed-up `APP_DATA_KEY` matches production.
 4. Confirm the release checkout is clean, committed, and matches `origin/main`.
 5. Build and deploy frontend and backend as one release.
@@ -2134,6 +2132,6 @@ only — a command has to run for anything to be deleted. A production instance
 needs `app:cleanup-logs`, `app:cleanup-personal-data` and
 `app:cleanup-expired-shares` daily, plus `app:cleanup-content-reports`, and
 `app:dropbox-sync` if the instance uses Dropbox imports. Crontab examples are in
-[SSH-deploy.md §7](SSH-deploy.md#7-background-jobs-cron--systemd-timers);
+[host maintenance](docs/host-maintenance.md);
 content-report retention details are in
 [docs/content-reporting.md](docs/content-reporting.md#configuration).

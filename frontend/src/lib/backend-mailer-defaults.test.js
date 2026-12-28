@@ -13,8 +13,8 @@ describe("backend mailer from-name defaults", () => {
     ["backend/.env.example", 'MAILER_FROM_NAME="Panel Page Flip"'],
     ["scripts/.env.deploy.example", 'PROD_MAILER_FROM_NAME="Panel Page Flip"'],
     ["scripts/build-release.sh", "PROD_MAILER_FROM_NAME:-Panel Page Flip"],
-    ["scripts/server/server-install.sh", 'MAILER_FROM_NAME="Panel Page Flip"'],
-    ["SSH-deploy.md", 'MAILER_FROM_NAME="Panel Page Flip"'],
+    ["scripts/o2switch/production.env.example", 'MAILER_FROM_NAME="Panel Page Flip"'],
+    ["scripts/o2switch/preprod.env.example", 'MAILER_FROM_NAME="Panel Page Flip"'],
   ])("%s uses the safe product default", (relativePath, expectedSetting) => {
     expect(readFileSync(resolve(repositoryRoot, relativePath), "utf8")).toContain(expectedSetting);
   });

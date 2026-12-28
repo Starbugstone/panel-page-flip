@@ -36,7 +36,7 @@ framework:
             #
             # Set SHARE_NOTIFICATION_TRANSPORT_DSN to the doctrine DSN once
             # `messenger:consume share_notifications` is running. See
-            # SSH-deploy.md §7.3.
+            # docs/host-maintenance.md.
             share_notifications: '%env(default:share_notification_transport_dsn_default:SHARE_NOTIFICATION_TRANSPORT_DSN)%'
 
         default_bus: messenger.bus.default

@@ -113,7 +113,7 @@ services:
     volumes:
       - ./frontend:/app
       # Only the route generator, not all of scripts/: that directory can hold
-      # .env.deploy with production FTP/SSH secrets.
+      # .env.deploy with production FTP secrets.
       - ./scripts/generate-nginx-routes.mjs:/scripts/generate-nginx-routes.mjs:ro
       - ./backend/config/frontend-routes.json:/backend/config/frontend-routes.json:ro
       # Keeps the container's node_modules off the host's, which is built for
