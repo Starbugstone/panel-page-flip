@@ -447,13 +447,13 @@ name is later than the frozen copy's; the ones from the preparation are older. E
 the site was running, so a comic deleted at that moment can come back without its file. The last
 command lists such comics. Delete one only after confirming that it does not open in the application.
 
-If `$save/live.cnf` was deleted, recreate it first (Prepare, step 6). Remove the poller and the
+If `$save/live.cnf` or `$save/compare-trees.php` was deleted, recreate it first (Prepare, steps 6 and 2). Remove the poller and the
 application's cron jobs in cPanel. Then, on the new site:
 
 ```bash
 snapshot=REPLACE
 previous=$(readlink -f "$root/current")
-control disable && freeze "$previous/public" "$save/htaccess.new" && wait_for_writers \
+[ -f "$save/compare-trees.php" ] && control disable && freeze "$previous/public" "$save/htaccess.new" && wait_for_writers \
   && restore_database "$save/live.cnf" "$live_db" "$snapshot" \
   && copy_files "$snapshot/uploads" "$root/shared/uploads" \
   && rsync -ac --delete "$snapshot/quarantine/" "$root/shared/quarantine/" \
