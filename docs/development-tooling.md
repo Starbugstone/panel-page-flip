@@ -78,6 +78,7 @@ php tests/o2switch/health-test.php
 php tests/o2switch/branch-routing-test.php
 bash tests/o2switch/install-targets-test.sh
 bash tests/o2switch/hooks-test.sh
+bash tests/o2switch/compare-trees-test.sh
 ```
 
 The fixtures cover exact push CI routing, separate target installs, the build
