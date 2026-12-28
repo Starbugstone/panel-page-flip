@@ -134,6 +134,10 @@ missing_files() {
    copy does not hold back a deployment. This needs a `main` commit that contains
    `backend/tests/Unit/Configuration/FrontControllerReleaseSwitchTest.php`.
 
+   A release without it cannot hand over. If one has already served production, end the site's PHP
+   processes (`pkill -u "$USER" lsphp`) during the freeze, just before deploying the next release. The
+   placeholder has no PHP, so a first cut-over does not need this.
+
 3. **Environment.** Start from the live site's own file. Never copy staging's.
 
    ```bash

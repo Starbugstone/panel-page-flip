@@ -37,6 +37,27 @@ final class FrontControllerReleaseSwitchTest extends TestCase
         self::assertSame($this->root.'/releases/new', $this->serve('releases/new'));
     }
 
+    /**
+     * Loading a second release into the same request declares Composer's classes twice.
+     *
+     * @dataProvider entryPoints
+     */
+    public function testASwitchWhileARequestStartsDoesNotMixReleases(string $entryPoint): void
+    {
+        symlink($this->root.'/releases/new', $this->root.'/current');
+        symlink($this->root.'/releases/old', $this->root.'/switch-while-loading');
+
+        self::assertSame($this->root.'/releases/new', $this->serve($entryPoint));
+        self::assertSame($this->root.'/releases/old', readlink($this->root.'/current'));
+    }
+
+    /** @return iterable<string, array{string}> */
+    public static function entryPoints(): iterable
+    {
+        yield 'through the link' => ['current'];
+        yield 'through a cached previous release' => ['releases/old'];
+    }
+
     /** @dataProvider linksThatMustNotBeFollowed */
     public function testItRunsItsOwnReleaseOtherwise(?string $target, string $served): void
     {
@@ -63,6 +84,10 @@ final class FrontControllerReleaseSwitchTest extends TestCase
         // Like Symfony Runtime: the script it loads decides which application runs.
         $files->dumpFile($directory.'/vendor/autoload_runtime.php', <<<'PHP'
             <?php
+            $root = dirname(__DIR__, 3);
+            if (is_link($root.'/switch-while-loading')) {
+                rename($root.'/switch-while-loading', $root.'/current');
+            }
             $app = require $_SERVER['SCRIPT_FILENAME'];
             echo is_callable($app) && $_SERVER['SCRIPT_FILENAME'] === dirname(__DIR__).'/public/index.php' ? dirname(__DIR__) : 'wrong application';
             exit;
