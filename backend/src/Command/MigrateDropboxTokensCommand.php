@@ -2,7 +2,6 @@
 
 namespace App\Command;
 
-use App\Entity\User;
 use App\Service\AppDataEncryptionService;
 use Doctrine\ORM\EntityManagerInterface;
 use Symfony\Component\Console\Attribute\AsCommand;
@@ -13,7 +12,7 @@ use Symfony\Component\Console\Style\SymfonyStyle;
 
 #[AsCommand(
     name: 'app:migrate-dropbox-tokens',
-    description: 'Re-saves Dropbox-connected users so plaintext tokens are encrypted at rest.',
+    description: 'Encrypts Dropbox tokens that are still stored as plaintext.',
 )]
 class MigrateDropboxTokensCommand extends Command
 {
@@ -27,32 +26,31 @@ class MigrateDropboxTokensCommand extends Command
     protected function execute(InputInterface $input, OutputInterface $output): int
     {
         $io = new SymfonyStyle($input, $output);
-        $users = $this->entityManager->getRepository(User::class)->createQueryBuilder('u')
-            ->where('u.dropboxAccessToken IS NOT NULL')
-            ->andWhere('u.dropboxAccessToken != :empty')
-            ->orWhere('(u.dropboxRefreshToken IS NOT NULL AND u.dropboxRefreshToken != :empty)')
-            ->setParameter('empty', '')
-            ->getQuery()
-            ->getResult();
-
-        $updated = 0;
         $connection = $this->entityManager->getConnection();
+        $updated = [];
 
-        $connection->transactional(function () use ($connection, $users, &$updated): void {
-            foreach ($users as $user) {
-                if (!$user instanceof User || !$user->getId()) {
+        // Read the stored columns: loading User entities would decrypt them. This
+        // runs on a live site at every deployment, so a value that is already
+        // encrypted, or that its owner changes meanwhile, must be left alone.
+        foreach (['dropbox_access_token', 'dropbox_refresh_token'] as $column) {
+            $stored = $connection->fetchAllKeyValue(
+                "SELECT id, $column FROM `user` WHERE $column IS NOT NULL AND $column <> ''"
+            );
+            foreach ($stored as $id => $value) {
+                if ($this->encryption->isEncrypted($value)) {
                     continue;
                 }
-
-                $connection->update('user', [
-                    'dropbox_access_token' => $this->encryption->encrypt($user->getDropboxAccessToken()),
-                    'dropbox_refresh_token' => $this->encryption->encrypt($user->getDropboxRefreshToken()),
-                ], ['id' => $user->getId()]);
-                $updated++;
+                $changed = $connection->executeStatement(
+                    "UPDATE `user` SET $column = :encrypted WHERE id = :id AND BINARY $column = :stored",
+                    ['encrypted' => $this->encryption->encrypt($value), 'id' => $id, 'stored' => $value]
+                );
+                if ($changed > 0) {
+                    $updated[$id] = true;
+                }
             }
-        });
+        }
 
-        $io->success(sprintf('Encrypted Dropbox tokens for %d user(s).', $updated));
+        $io->success(sprintf('Encrypted Dropbox tokens for %d user(s).', count($updated)));
 
         return Command::SUCCESS;
     }

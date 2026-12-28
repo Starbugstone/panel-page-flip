@@ -563,7 +563,9 @@ final class ShareContentCodeTest extends AbstractApiTestCase
 
         self::assertSame(429, $realStatus);
         self::assertSame($realStatus, $this->browser()->getResponse()->getStatusCode());
-        self::assertSame($real['message'], $imaginary['message']);
+        // The wait is counted in minutes, so it can tick over between the requests.
+        $withoutWait = static fn (string $message): string => preg_replace('/\d+ minute/', 'N minute', $message);
+        self::assertSame($withoutWait($real['message']), $withoutWait($imaginary['message']));
 
         // And the live code really was live: nothing was handed over, so the
         // refusal was the guard rather than the code having been spent.
