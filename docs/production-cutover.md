@@ -35,12 +35,12 @@ reviewed=REPLACE                 # full ID of the reviewed commit this runbook w
 mkdir -p "$save"
 control() { "$php" "$root/control/deploy.php" "$root/control/config.json" "$@"; }
 
-# The same for a deployment. It ignores Ctrl+C and is stopped after 20 minutes, so that it cannot
-# block the way back. If it had already opened the new release, `current` is put back.
+# The same for a deployment. It ignores Ctrl+C and is stopped after $limit, 20 minutes unless set,
+# so that it cannot block the way back. If it had already opened the new release, `current` is put back.
 deploy() (
   trap '' INT
   before=$(readlink "$root/current") || exit 1
-  timeout --kill-after=30s 20m "$php" "$root/control/deploy.php" "$root/control/config.json" "$@" && exit 0
+  timeout --kill-after=30s "${limit:-20m}" "$php" "$root/control/deploy.php" "$root/control/config.json" "$@" && exit 0
   status=$?
   if [ "$(readlink "$root/current")" != "$before" ]; then
     rm -f "$root/current.back" && ln -s "$before" "$root/current.back" && mv -T "$root/current.back" "$root/current" \
@@ -151,11 +151,11 @@ missing_files() {
    "$php" -v; "$php" "$composer" --version; "$node_dir/node" --version
    for tool in mariadb mariadb-dump rsync flock timeout; do command -v "$tool" || echo "MISSING: $tool"; done
    diff "$old/public/.htaccess" "$checkout/backend/public/.htaccess"
-   git -C "$checkout" fetch origin && git -C "$checkout" show "$reviewed:scripts/o2switch/compare-trees.php" > "$save/compare-trees.php" \
-     && "$php" -l "$save/compare-trees.php"    # must print "No syntax errors detected"
+   git -C "$checkout" fetch origin && git -C "$checkout" show "$reviewed:scripts/o2switch/compare-trees.php" > "$save/new.php" \
+     && [ -s "$save/new.php" ] && "$php" -l "$save/new.php" && mv "$save/new.php" "$save/compare-trees.php" && echo "comparison script installed"
    ```
 
-   The last command does not move the checkout, which stays on `main`.
+   Fetching does not move the checkout, which stays on `main`.
 
    The `diff` may show only comments, unless the live site uses the older tracked file: then compare
    with `git -C "$checkout" show dcf3da3:backend/public/.htaccess` instead. A line added by cPanel or
@@ -465,11 +465,11 @@ To cancel while it is still waiting for writers, reopen the site with
 cron jobs and run `control enable`. Once the database restore has started, finish it.
 
 Only after `data restored`, build and open a new release. This applies any migration newer than the
-snapshot:
+snapshot. Its backup may have to copy every restored file again, hence the longer limit:
 
 ```bash
 previous=$(readlink -f "$root/current")
-deploy retry && [ "$(readlink -f "$root/current")" != "$previous" ] \
+limit=4h deploy retry && [ "$(readlink -f "$root/current")" != "$previous" ] \
   && { [ ! -d "$previous" ] || cp -p "$save/htaccess.new" "$previous/public/.htaccess"; } \
   && rm "$save/htaccess.new" \
   && echo "restored release is live" && missing_files
