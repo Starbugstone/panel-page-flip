@@ -21,7 +21,7 @@ you open a new shell, run this block again. The helpers print a success message,
 `old` is the backend directory of the current site, whose `public/` is the document root.
 
 ```bash
-set -u
+set -uo pipefail
 umask 077
 old=/home/ACCOUNT/sites/comics/backend
 root=/home/ACCOUNT/apps/panel-page-flip-production
@@ -67,10 +67,12 @@ freeze() {
   { printf 'RewriteEngine On\nRewriteRule ^ - [R=503,L]\n'; cat "$2"; } > "$2.freeze" && cp "$2.freeze" "$1/.htaccess"
 }
 
-# Wait until the application has had no database connection for a minute. Requests and jobs that
-# started before a freeze keep running; a Dropbox sync can take many minutes.
+# Check that the site answers 503, then wait until the application has had no database connection
+# for a minute. Requests and jobs that started earlier keep running; a Dropbox sync can take long.
 wait_for_writers() {
-  local quiet=0 n
+  local quiet=0 n status
+  status=$(curl -s -o /dev/null -w '%{http_code}' "$site/api/me?check=$RANDOM")
+  [ "$status" = 503 ] || { echo "STOP: the site answers $status, not 503"; return 1; }
   while [ "$quiet" -lt 12 ]; do
     n=$(mariadb --defaults-file="$save/live.cnf" -N -e "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE USER = SUBSTRING_INDEX(USER(), '@', 1) AND ID <> CONNECTION_ID()") || return 1
     if [ "$n" = 0 ]; then quiet=$((quiet + 1)); else quiet=0; echo "$n connection(s) still open"; fi
@@ -81,9 +83,17 @@ wait_for_writers() {
 
 # Make TO identical to FROM and prove it. copy_files FROM TO
 copy_files() {
-  rsync -a --delete "$1/" "$2/" \
+  rsync -ac --delete "$1/" "$2/" \
     && (cd "$1" && find . -type f -print0 | sort -z | xargs -0 -r sha256sum) > "$save/uploads.sha256" \
     && (cd "$2" && sha256sum --quiet -c "$save/uploads.sha256") && echo "files verified"
+}
+
+# List comics in the live database whose file is absent from the new site.
+missing_files() {
+  mariadb --defaults-file="$save/live.cnf" -N "$live_db" -e 'SELECT owner_id, file_path, id FROM comic' \
+    | while IFS=$'\t' read -r owner file id; do
+        [ -f "$root/shared/uploads/comics/$owner/$file" ] || echo "comic $id has no file"
+      done && echo "comics checked"
 }
 ```
 
@@ -111,8 +121,10 @@ copy_files() {
    diff "$old/public/.htaccess" "$checkout/backend/public/.htaccess"
    ```
 
-   The `diff` may show only comments. A line added by cPanel or by hand, such as a PHP handler, will
-   not be in the new releases: move it to the domain's settings, or to `main`, first.
+   The `diff` may show only comments, unless the live site uses the older tracked file: then compare
+   with `git -C "$checkout" show dcf3da3:backend/public/.htaccess` instead. A line added by cPanel or
+   by hand, such as a PHP handler, will not be in the new releases: move it to the domain's settings,
+   or to `main`, first.
 
    In cPanel, the production domain must use the same PHP version, handler and OPcache settings as
    staging, which already switches releases correctly. A persistent PHP-FPM pool with the default
@@ -204,9 +216,7 @@ copy_files() {
 1. **Freeze.** Disable any cron job that uses the old site, then put it in maintenance:
 
    ```bash
-   freeze "$old/public" "$save/htaccess.old"
-   curl -s -o /dev/null -w '%{http_code}\n' "$site/api/me"    # 503
-   wait_for_writers    # must end with "no writers left"
+   freeze "$old/public" "$save/htaccess.old" && wait_for_writers    # must end with "no writers left"
    ```
 
 2. **Final copy and matching backup.** Both describe the same frozen moment.
@@ -220,6 +230,14 @@ copy_files() {
    ```
 
    This copy stays after deployments prune their own. Note its name.
+
+   **To abandon the move before step 3**, reopen the old site and re-enable its cron jobs. Do not use
+   [Go back](#go-back-to-the-old-site): the new copy may be incomplete, and going back would delete
+   the missing comics from the old site.
+
+   ```bash
+   cp -p "$save/htaccess.old" "$old/public/.htaccess" && rm "$save/htaccess.old"
+   ```
 
 3. **Switch the document root** of `comics.starbugstone.com` in cPanel to
    `$root/current/public`. Keep the domain's PHP version. Wait until `curl -s "$site/"` shows
@@ -281,6 +299,8 @@ commit is not tried again. Fix forward on `main`, or use `control retry` if the 
 
 ### Go back to the old site
 
+Only for a move that printed `frozen snapshot saved` and switched the document root.
+
 The old code works with the migrated database. The release that introduces this deployment adds one
 migration, which only removes email addresses from stored share-owner names. Later releases may
 differ: check their migrations first.
@@ -290,10 +310,10 @@ differ: check their migrations first.
 
 2. Set the document root back to `$old/public`. The old site is still frozen from the cut-over, so
    this stops all writes. Then copy back the comics uploaded since the move. Do not do this if
-   `$root/shared/uploads` is damaged.
+   `$root/shared/uploads` is damaged. If the command reports an answer other than 503, cPanel has
+   not applied the change yet: wait and run it again.
 
    ```bash
-   curl -s -o /dev/null -w '%{http_code}\n' "$site/api/me"    # 503
    wait_for_writers && take_backup && copy_files "$root/shared/uploads" "$old/public/uploads"
    ```
 
@@ -307,8 +327,11 @@ differ: check their migrations first.
 ### Restore damaged data
 
 Always restore the database **and** the files from the same snapshot. Restoring only one leaves
-comics without files or files without comics. Everything written after that snapshot is lost. Use
-the frozen copy, or a newer one in `$root/shared/backups/`.
+comics without files or files without comics. Everything written after that snapshot is lost.
+
+The frozen copy is consistent. The snapshots in `$root/shared/backups/` are newer, but each was taken
+while the site was running: a comic deleted at that moment can come back without its file. The last
+command lists such comics; delete them in the application.
 
 Remove the poller and the application's cron jobs in cPanel. Then, on the new site:
 
@@ -317,13 +340,24 @@ snapshot=REPLACE
 damaged=$(readlink -f "$root/current")
 control disable && freeze "$damaged/public" "$save/htaccess.new" && wait_for_writers \
   && restore_database "$save/live.cnf" "$live_db" "$snapshot" \
-  && rsync -a --delete "$snapshot/uploads/" "$root/shared/uploads/" \
-  && rsync -a --delete "$snapshot/quarantine/" "$root/shared/quarantine/" \
-  && control retry && cp -p "$save/htaccess.new" "$damaged/public/.htaccess" && rm "$save/htaccess.new"
+  && copy_files "$snapshot/uploads" "$root/shared/uploads" \
+  && rsync -ac --delete "$snapshot/quarantine/" "$root/shared/quarantine/" \
+  && echo "data restored"
 ```
 
-`control retry` applies any migration newer than the snapshot and opens the site as a new release.
-If it fails, the site stays frozen. Check the site, then restore the cron jobs and `control enable`.
+Only after `data restored`, build and open a new release. This applies any migration newer than the
+snapshot:
+
+```bash
+control retry && [ "$(readlink -f "$root/current")" != "$damaged" ] \
+  && { [ ! -d "$damaged" ] || cp -p "$save/htaccess.new" "$damaged/public/.htaccess"; } \
+  && rm "$save/htaccess.new" \
+  && echo "restored release is live" && missing_files
+```
+
+Without `restored release is live`, the site is still frozen. If it was waiting for push CI, get
+`main` green and run this second block again. Check the site, then restore the cron jobs and run
+`control enable`.
 
 ## Clean up
 
