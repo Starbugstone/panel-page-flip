@@ -129,17 +129,16 @@ missing_files() {
    by hand, such as a PHP handler, will not be in the new releases: move it to the domain's settings,
    or to `main`, first.
 
-   The web server's PHP must behave as on staging, which already switches releases correctly. The
-   command line and `.user.ini` do not show this, because the web handler may ignore them. Put this in
-   a randomly named `.php` file in each document root, open both in a browser, then delete them:
+   In cPanel, the production domain must use the same PHP version as staging. Its OPcache settings may
+   differ: each release's front controller hands over to the release that `current` names, so a cached
+   copy does not hold back a deployment. This needs a `main` commit that contains
+   `backend/tests/Unit/Configuration/FrontControllerReleaseSwitchTest.php`.
 
-   ```php
-   <?php header('Content-Type: text/plain'); header('Cache-Control: no-store'); echo PHP_VERSION, ' ', PHP_SAPI, "\n"; foreach (['opcache.enable', 'opcache.revalidate_path', 'opcache.validate_timestamps', 'opcache.revalidate_freq', 'realpath_cache_ttl'] as $k) echo $k, '=', var_export(ini_get($k), true), "\n";
-   ```
-
-   Stop if the values differ. A persistent PHP pool with `opcache.revalidate_path=0` can keep serving
-   the previous release through the `current` link; the deployment then times out and restores the old
-   code. Equal values are not proof: the first automatic deployment is.
+   A release without it cannot hand over. If one has already served production, restart the site's PHP
+   during the freeze, just before deploying the next release. `pkill -u "$USER" lsphp` does that, but
+   for **every site on the cPanel account**, staging included, and it cuts off their running requests.
+   Agree a moment with the owners of those sites first. The placeholder has no PHP, so a first cut-over
+   does not need any of this.
 
 3. **Environment.** Start from the live site's own file. Never copy staging's.
 
