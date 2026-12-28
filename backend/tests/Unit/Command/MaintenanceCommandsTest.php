@@ -9,13 +9,11 @@ use App\Command\CleanupContentReportsCommand;
 use App\Command\ComicFormatsCheckCommand;
 use App\Command\DropboxSyncCommand;
 use App\Command\ImportComicsCommand;
-use App\Command\MigrateDropboxTokensCommand;
 use App\Command\PruneComicPagesCommand;
 use App\Command\TestEmailVerificationCommand;
 use App\Entity\User;
 use App\Repository\ComicRepository;
 use App\Repository\UserRepository;
-use App\Service\AppDataEncryptionService;
 use App\Service\ComicFormatService;
 use App\Service\ComicPageCache;
 use App\Service\ComicPageDelivery;
@@ -26,7 +24,6 @@ use App\Service\DropboxImportService;
 use App\Service\EmailVerificationMailer;
 use App\Service\EmailVerificationService;
 use App\Service\PublicUrl;
-use Doctrine\DBAL\Connection;
 use Doctrine\ORM\EntityManagerInterface;
 use Doctrine\ORM\EntityRepository;
 use Doctrine\ORM\Query;
@@ -182,33 +179,6 @@ final class MaintenanceCommandsTest extends TestCase
             'user_email' => 'reader@example.test',
         ]));
         self::assertStringContainsString('does not exist', $tester->getDisplay());
-    }
-
-    public function testDropboxTokenMigrationHandlesAnEmptyInstallation(): void
-    {
-        $query = $this->createMock(Query::class);
-        $query->method('getResult')->willReturn([]);
-        $builder = $this->createMock(QueryBuilder::class);
-        $builder->method('where')->willReturnSelf();
-        $builder->method('andWhere')->willReturnSelf();
-        $builder->expects(self::once())->method('orWhere')->with(self::stringContains('dropboxRefreshToken'))->willReturnSelf();
-        $builder->method('setParameter')->willReturnSelf();
-        $builder->method('getQuery')->willReturn($query);
-        $repository = $this->createMock(EntityRepository::class);
-        $repository->method('createQueryBuilder')->willReturn($builder);
-        $connection = $this->createMock(Connection::class);
-        $connection->method('transactional')->willReturnCallback(static function (callable $work) use ($connection): mixed {
-            return $work($connection);
-        });
-        $entityManager = $this->entityManagerWithRepository($repository);
-        $entityManager->method('getConnection')->willReturn($connection);
-        $tester = new CommandTester(new MigrateDropboxTokensCommand(
-            $entityManager,
-            $this->createMock(AppDataEncryptionService::class),
-        ));
-
-        self::assertSame(Command::SUCCESS, $tester->execute([]));
-        self::assertStringContainsString('Encrypted Dropbox tokens for 0 user(s)', $tester->getDisplay());
     }
 
     public function testPagePruneDryRunReportsWhatWouldBeReclaimed(): void
