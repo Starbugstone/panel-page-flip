@@ -54,6 +54,11 @@ control() { "$php" "$root/control/deploy.php" "$root/control/config.json" "$@"; 
    command -v mariadb-dump rsync flock timeout
    ```
 
+   In cPanel, the production domain must use the same PHP version, handler and OPcache settings as
+   staging, which already switches releases correctly. A persistent PHP-FPM pool with the default
+   `opcache.revalidate_path=0` can keep serving the previous release through the `current` link.
+   The deployment then times out and restores the old code.
+
 3. **Environment.** Start from the live site's own file. Never copy staging's.
 
    ```bash
