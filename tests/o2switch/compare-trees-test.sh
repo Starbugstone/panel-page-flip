@@ -7,7 +7,7 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 compare() { php "$repo/scripts/o2switch/compare-trees.php" "$work/cache" "$@" > "$work/out" 2>&1; }
-hashes() { wc -l < "$work/cache"; }
+reads() { grep -q "^$1 file(s), " "$work/out" || fail "expected $1 file(s) read: $(cat "$work/out")"; }
 
 mkdir -p "$work/bin" "$work/old/comics/1" "$work/shared/quarantine"
 printf '#!/bin/sh\necho "-- Dump completed"\n' > "$work/bin/mariadb-dump"
@@ -25,15 +25,15 @@ backup() {
 backup; first=$snapshot
 sleep 2 # Files changed in the last second are deliberately not remembered.
 
-compare "$work/old" "$work/shared/uploads" "$first/uploads" || fail "identical trees: $(cat "$work/out")"
+compare "$work/old" "$work/shared/uploads" --snapshot="$first/uploads" || fail "identical trees: $(cat "$work/out")"
 grep -q 'files verified: 6 identical in 3 directories' "$work/out" || fail 'wrong count'
-[ "$(hashes)" = 18 ] || fail 'every file must be read the first time'
+reads 18
 
 # The next snapshot hard-links the first one, which changes ctime but not content.
 sleep 1; backup
 [ "$snapshot" != "$first" ] || fail 'no second snapshot'
-compare "$work/old" "$work/shared/uploads" "$snapshot/uploads" || fail "second snapshot: $(cat "$work/out")"
-[ "$(hashes)" = 18 ] || fail 'unchanged files were read again'
+compare "$work/old" "$work/shared/uploads" --snapshot="$snapshot/uploads" || fail "second snapshot: $(cat "$work/out")"
+reads 0
 
 # Same size and mtime, other content: rsync would miss this one.
 file="$work/shared/uploads/comics/1/comic 3.cbz"
@@ -46,7 +46,25 @@ grep -q '^STOP: 1 file(s) differ' "$work/out" || fail 'changed content was not r
 grep -q 'comic 3' "$work/out" && fail 'a file name was printed'
 grep -qx 'comics/1/comic 3.cbz' "$work/cache.different" || fail 'the difference was not listed'
 rsync -ac "$work/old/" "$work/shared/uploads/"
+
+# The same outside the snapshots, for a file that has another hard link.
+ln "$file" "$work/other-link"
+sleep 2; compare "$work/old" "$work/shared/uploads" || fail 'a hard link is not a difference'
+touch -r "$file" "$work/stamp"
+printf 'damaged' | dd of="$file" conv=notrunc status=none
+touch -r "$work/stamp" "$file"
+compare "$work/old" "$work/shared/uploads" && fail 'changed content of a linked file went unnoticed'
+rsync -ac "$work/old/" "$work/shared/uploads/"
 compare "$work/old" "$work/shared/uploads" || fail 'the repaired copy must match'
+
+# A symlink can be equal on both sides and still lead nowhere on one.
+ln -s ../../outside "$work/old/link"; ln -s ../../outside "$work/shared/uploads/link"
+compare "$work/old" "$work/shared/uploads" && fail 'a symlink was accepted'
+rm "$work/old/link" "$work/shared/uploads/link"
+if [ "$(id -u)" != 0 ]; then
+  chmod 000 "$snapshot/uploads/comics/1/comic 1.cbz"
+  compare "$work/old" --snapshot="$snapshot/uploads" && fail 'an unreadable file was accepted'
+fi
 
 rm "$file"
 compare "$work/old" "$work/shared/uploads" && fail 'a missing file went unnoticed'

@@ -31,8 +31,12 @@ php=/ABSOLUTE/PATH/TO/php        # same PHP version as the domain
 save=/home/ACCOUNT/cutover-backup
 site=https://comics.starbugstone.com
 live_db=REPLACE                  # the production database
+reviewed=REPLACE                 # full ID of the reviewed commit this runbook was taken from
 mkdir -p "$save"
 control() { "$php" "$root/control/deploy.php" "$root/control/config.json" "$@"; }
+
+# The same for a deployment, stopped after 20 minutes so that it cannot block the way back.
+deploy() { timeout --kill-after=30s 20m "$php" "$root/control/deploy.php" "$root/control/config.json" "$@"; }
 
 # Row count of every table. Fails instead of printing a partial list.
 counts() {
@@ -82,6 +86,7 @@ wait_for_writers() {
 }
 
 # Prove that directories hold the same files. Reads only files not yet hashed, or changed since.
+# Write --snapshot= before a directory in shared/backups, and only there.
 compare() { "$php" "$save/compare-trees.php" "$save/hashes" "$@"; }
 
 # Make TO identical to FROM and prove it, reading only what changed. sync_files FROM TO
@@ -89,6 +94,14 @@ sync_files() { rsync -a --delete "$1/" "$2/" && compare "$1" "$2"; }
 
 # The same for damaged files: trusts nothing and reads everything again, which is slow.
 copy_files() { rsync -ac --delete "$1/" "$2/" && rm -f "$save/hashes" && compare "$1" "$2"; }
+
+# Copy everything that changed since the first copy, then take and check a matching backup.
+final_copy() {
+  sync_files "$old/public/uploads" "$root/shared/uploads" \
+    && { [ ! -d "$old/var/quarantine" ] || rsync -a --delete "$old/var/quarantine/" "$root/shared/quarantine/"; } \
+    && { [ ! -d "$old/var/log" ] || rsync -a "$old/var/log/" "$root/shared/log/"; } \
+    && take_backup && compare "$old/public/uploads" --snapshot="$snapshot/uploads"
+}
 
 # List comics in the live database whose file is absent from the new site. Older comics can be
 # stored in either of the other two places, as in ComicService::findComicSource().
@@ -124,8 +137,11 @@ missing_files() {
    "$php" -v; "$php" "$composer" --version; "$node_dir/node" --version
    for tool in mariadb mariadb-dump rsync flock timeout; do command -v "$tool" || echo "MISSING: $tool"; done
    diff "$old/public/.htaccess" "$checkout/backend/public/.htaccess"
-   install -m 600 "$checkout/scripts/o2switch/compare-trees.php" "$save/"
+   git -C "$checkout" fetch origin && git -C "$checkout" show "$reviewed:scripts/o2switch/compare-trees.php" > "$save/compare-trees.php" \
+     && "$php" -l "$save/compare-trees.php"    # must print "No syntax errors detected"
    ```
+
+   The last command does not move the checkout, which stays on `main`.
 
    The `diff` may show only comments, unless the live site uses the older tracked file: then compare
    with `git -C "$checkout" show dcf3da3:backend/public/.htaccess` instead. A line added by cPanel or
@@ -190,27 +206,35 @@ missing_files() {
    writes only to `$root/shared/backups/` and prints no secrets.
 
    ```bash
-   take_backup && sync_files "$old/public/uploads" "$root/shared/uploads" && compare "$root/shared/uploads" "$snapshot/uploads"
+   take_backup
    ```
 
-   It must print `Private database and upload backup saved.`, `Dump completed` and `files verified`
-   twice. Fix any reported setting now, not during the freeze. If `compare` is interrupted, run it
-   again: it continues. If only comics uploaded or deleted meanwhile differ, take another backup,
-   which is now quick, and repeat.
+   It must print `Private database and upload backup saved.` and `Dump completed`. Fix any reported
+   setting now, not during the freeze.
 
-   **If the backup itself is interrupted**, do not start another one or deploy: both delete the
-   unfinished `.partial-` directory. Check that no `rsync` is running, then finish it by hand:
+   **If the backup is interrupted**, do not start another one or deploy: both delete the unfinished
+   `.partial-` directory. Check that no `rsync` is running, then finish it by hand:
 
    ```bash
    partial=$(ls -d "$root"/shared/backups/.partial-*); snapshot=${partial/.partial-/}
    [ -d "$partial" ] && [ ! -e "$partial/client.cnf" ] && tail -1 "$partial/database.sql" | grep 'Dump completed' \
      && rsync -a --delete "$root/shared/uploads/" "$partial/uploads/" \
      && rsync -a --delete "$root/shared/quarantine/" "$partial/quarantine/" \
-     && compare "$root/shared/uploads" "$partial/uploads" && mv "$partial" "$snapshot" && echo "snapshot finished"
+     && compare "$root/shared/uploads" --snapshot="$partial/uploads" && mv "$partial" "$snapshot" && echo "snapshot finished"
    ```
 
    Its database dump is older than its files. It is good for the restore test and for sharing files
-   with later snapshots, not for a real restore: take one more backup, now quick, for that.
+   with later snapshots, not for a real restore. Step 7 takes one that is.
+
+   **In both cases, then check all three copies.** This is the slow, complete reading that keeps the
+   freeze short. If it is interrupted, run it again: it continues.
+
+   ```bash
+   sync_files "$old/public/uploads" "$root/shared/uploads" && compare "$root/shared/uploads" --snapshot="$snapshot/uploads"
+   ```
+
+   It must print `files verified` twice. If the second one stops only because comics were uploaded or
+   deleted since the backup, continue: step 7 takes a new backup and checks it.
 
 6. **Test the restore.** Create an empty database and user in cPanel for this only. Put that user's
    credentials in `$save/restore.cnf`, and the live site's own database user in `$save/live.cnf`,
@@ -238,10 +262,11 @@ missing_files() {
    stop. Drop the test database afterwards.
 
 7. **Rehearse the freeze** shortly before it, with the site still open. This must take minutes and
-   read almost nothing. If it does not, find out why before freezing.
+   read almost nothing. It must print `files verified` twice; an upload at that very moment can
+   prevent it, so repeat it then. If it stays slow or fails, find out why before freezing.
 
    ```bash
-   time { sync_files "$old/public/uploads" "$root/shared/uploads" && take_backup && compare "$root/shared/uploads" "$snapshot/uploads"; }
+   time final_copy
    ```
 
 8. **Record the way back.** Note the current document root and the PHP version selected for the
@@ -252,12 +277,15 @@ missing_files() {
 
 ### Time limits
 
-Count from the freeze. Each way back is quick because only new or changed files are read.
+Count from the freeze. These are the moments to decide, not promises of when the site is back.
 
 | If this is not done | after | then |
 |---|---|---|
 | `frozen snapshot saved` | 15 minutes | abandon, as described in step 2: under a minute |
-| A healthy first release | 40 minutes | [go back](#go-back-to-the-old-site): about 10 minutes |
+| A healthy first release | 40 minutes | [go back](#go-back-to-the-old-site): usually about 10 minutes |
+
+`deploy` stops itself after 20 minutes. To stop one earlier, press Ctrl+C in its terminal, once, and
+wait for the prompt. `control status` must then answer before you go back.
 
 A [full restore of damaged files](#restore-damaged-data) reads the whole library several times and can
 take hours on a slow disk. It is for damage only, never for a move that is merely late.
@@ -273,11 +301,7 @@ take hours on a slow disk. It is for damage only, never for a move that is merel
 2. **Final copy and matching backup.** Both describe the same frozen moment.
 
    ```bash
-   sync_files "$old/public/uploads" "$root/shared/uploads" \
-     && { [ ! -d "$old/var/quarantine" ] || rsync -a --delete "$old/var/quarantine/" "$root/shared/quarantine/"; } \
-     && { [ ! -d "$old/var/log" ] || rsync -a "$old/var/log/" "$root/shared/log/"; } \
-     && take_backup && compare "$old/public/uploads" "$snapshot/uploads" \
-     && frozen=$save/frozen-${snapshot##*/} && cp -al "$snapshot" "$frozen" \
+   final_copy && frozen=$save/frozen-${snapshot##*/} && cp -al "$snapshot" "$frozen" \
      && echo "frozen snapshot saved: $frozen"
    ```
 
@@ -298,25 +322,25 @@ take hours on a slow disk. It is for damage only, never for a move that is merel
 
    **If this is a second attempt**, check which release `$root/current` is. If
    `$root/current/public/.htaccess` does not exist, it is still the placeholder: continue as above, but
-   run `control retry` in step 4. If it exists, it is the release from the first attempt. Before
+   run `deploy retry` in step 4. If it exists, it is the release from the first attempt. Before
    switching the document root, freeze it:
 
    ```bash
    previous=$(readlink -f "$root/current"); freeze "$previous/public" "$save/htaccess.new"
    ```
 
-   Then switch, and in place of step 4 run the [`control retry` block](#restore-damaged-data). The old
+   Then switch, and in place of step 4 run the [`deploy retry` block](#restore-damaged-data). The old
    site also answers 503, so confirm the new document root in cPanel first. If the health check
    fails because the change came late, run the block again.
 
 4. **Deploy once by hand.**
 
    ```bash
-   control deploy; control status
+   deploy deploy; control status
    ```
 
    It takes another backup, applies migrations and keeps the release only if HTTPS reports its ID.
-   If it fails, read the newest file in `$root/logs/`, fix the cause and run `control retry`, or
+   If it fails, read the newest file in `$root/logs/`, fix the cause and run `deploy retry`, or
    [go back](#go-back-to-the-old-site).
 
 5. **Check the site.**
@@ -429,7 +453,7 @@ snapshot:
 
 ```bash
 previous=$(readlink -f "$root/current")
-control retry && [ "$(readlink -f "$root/current")" != "$previous" ] \
+deploy retry && [ "$(readlink -f "$root/current")" != "$previous" ] \
   && { [ ! -d "$previous" ] || cp -p "$save/htaccess.new" "$previous/public/.htaccess"; } \
   && rm "$save/htaccess.new" \
   && echo "restored release is live" && missing_files

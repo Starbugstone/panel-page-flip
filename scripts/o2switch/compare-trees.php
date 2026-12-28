@@ -2,17 +2,21 @@
 
 declare(strict_types=1);
 
-// Proves that directories hold the same files: compare-trees.php CACHE DIRECTORY DIRECTORY...
+// Proves that directories hold the same files:
+// compare-trees.php CACHE [--snapshot=]DIRECTORY [--snapshot=]DIRECTORY...
 //
-// Every file is hashed once. CACHE remembers the hash with the file's inode, size, mtime and
-// ctime, and a file is read again if any of them changed. Writing to a file always changes its
-// ctime, so a slow first run makes later runs quick without trusting names or sizes. Adding a
-// hard link also changes ctime: files with several links are snapshots, which are never
-// rewritten, and are matched on the rest. Damage below the filesystem is only found with a
+// Every file is hashed once. CACHE remembers the hash with the file's name, inode, size, mtime
+// and ctime, and a file is read again if any of them changed. Writing to a file always changes
+// its ctime, so a slow first run makes later runs quick without trusting names or sizes.
+//
+// Making the next snapshot adds a hard link, which also changes ctime. --snapshot ignores ctime,
+// so use it only for the deployer's private snapshots: nothing rewrites those.
+//
+// The directories must not change meanwhile. Damage below the filesystem is only found with a
 // new CACHE. An interrupted run continues where it stopped.
 
 if ($argc < 4) {
-    fwrite(STDERR, "Usage: compare-trees.php CACHE DIRECTORY DIRECTORY...\n");
+    fwrite(STDERR, "Usage: compare-trees.php CACHE [--snapshot=]DIRECTORY [--snapshot=]DIRECTORY...\n");
     exit(2);
 }
 umask(077);
@@ -20,19 +24,19 @@ umask(077);
 
 $known = [];
 foreach (is_file($cachePath) ? file($cachePath, FILE_IGNORE_NEW_LINES) : [] as $line) {
-    if (preg_match('/^(\d+:\d+:\d+:\d+) (\d+) ([a-f0-9]{64})$/D', $line, $match)) {
+    if (preg_match('/^([a-f0-9]{40}(?::\d+){4}) (\d+) ([a-f0-9]{64})$/D', $line, $match)) {
         $known[$match[1]] = [$match[2], $match[3]];
     }
 }
 $cache = fopen($cachePath, 'a');
-$bytes = 0;
+$bytes = $filesRead = 0;
 $started = microtime(true);
 
-$identify = static function (string $path): array {
+$identify = static function (string $path, string $name): array {
     clearstatcache(true, $path);
     $stat = @lstat($path) ?: throw new RuntimeException('A file disappeared while it was being checked.');
 
-    return [implode(':', [$stat['dev'], $stat['ino'], $stat['size'], $stat['mtime']]), (string) $stat['ctime'], $stat];
+    return [implode(':', [sha1($name), $stat['dev'], $stat['ino'], $stat['size'], $stat['mtime']]), (string) $stat['ctime'], $stat];
 };
 
 try {
@@ -41,29 +45,29 @@ try {
     }
     $trees = [];
     foreach ($directories as $directory) {
-        if (!is_dir($directory)) {
-            throw new RuntimeException('Every argument after the cache must be a directory.');
+        $snapshot = str_starts_with($directory, '--snapshot=');
+        $directory = rtrim($snapshot ? substr($directory, 11) : $directory, '/');
+        if (!is_dir($directory) || is_link($directory)) {
+            throw new RuntimeException('Every argument after the cache must be a real directory.');
         }
         $tree = [];
         $files = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($directory, FilesystemIterator::SKIP_DOTS));
         foreach ($files as $path => $file) {
-            $name = substr($path, strlen($directory));
-            if ($file->isLink()) {
-                $tree[ltrim($name, '/')] = 'link '.readlink($path);
-                continue;
+            // A symlink can lead to other content from another place, so equal links prove nothing.
+            if ($file->isLink() || !$file->isFile() || !$file->isReadable()) {
+                throw new RuntimeException('A symlink, special or unreadable file is in the way.');
             }
-            if (!$file->isFile()) {
-                throw new RuntimeException('Only files, directories and symlinks can be compared.');
-            }
-            [$key, $ctime, $stat] = $identify($path);
+            $name = substr($path, strlen($directory) + 1);
+            [$key, $ctime, $stat] = $identify($path, $name);
             [$knownCtime, $hash] = $known[$key] ?? [null, null];
-            if ($hash === null || ($stat['nlink'] === 1 && $knownCtime !== $ctime)) {
+            if ($hash === null || (!$snapshot && $knownCtime !== $ctime)) {
                 $now = time();
                 $hash = @hash_file('sha256', $path);
-                if ($hash === false || array_slice($identify($path), 0, 2) !== [$key, $ctime]) {
+                if ($hash === false || array_slice($identify($path, $name), 0, 2) !== [$key, $ctime]) {
                     throw new RuntimeException('A file is unreadable or changed while it was being read. Run this again.');
                 }
                 $bytes += $stat['size'];
+                ++$filesRead;
                 // Timestamps are in seconds: a file this recent could still change unnoticed.
                 if (max($stat['mtime'], $stat['ctime']) < $now - 1) {
                     $known[$key] = [$ctime, $hash];
@@ -72,7 +76,7 @@ try {
                     }
                 }
             }
-            $tree[ltrim($name, '/')] = $hash;
+            $tree[$name] = $hash;
         }
         $trees[] = $tree;
     }
@@ -82,7 +86,7 @@ try {
 }
 
 $seconds = microtime(true) - $started;
-printf("%.1f GiB read in %d s (%.0f MiB/s)\n", $bytes / 2 ** 30, $seconds, $bytes / 2 ** 20 / max($seconds, 0.001));
+printf("%d file(s), %.1f GiB read in %d s (%.0f MiB/s)\n", $filesRead, $bytes / 2 ** 30, $seconds, $bytes / 2 ** 20 / max($seconds, 0.001));
 
 $different = [];
 foreach (array_slice($trees, 1) as $tree) {
