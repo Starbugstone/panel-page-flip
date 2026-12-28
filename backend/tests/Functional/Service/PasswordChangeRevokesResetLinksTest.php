@@ -22,7 +22,13 @@ use Symfony\Component\PasswordHasher\Hasher\UserPasswordHasherInterface;
  */
 final class PasswordChangeRevokesResetLinksTest extends AbstractApiTestCase
 {
-    private const NEW_PASSWORD = 'N3w!Passw0rd-Strong#1';
+    private string $newPassword;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        $this->newPassword = self::randomPassword();
+    }
 
     public function testAnAdministratorChangingAPasswordKillsTheLinksAlreadySent(): void
     {
@@ -32,12 +38,12 @@ final class PasswordChangeRevokesResetLinksTest extends AbstractApiTestCase
         $this->assertLinkWorks($link);
         $this->createAndLoginAdmin();
 
-        $this->putJson('/api/users/'.$target->getId(), ['password' => self::NEW_PASSWORD]);
+        $this->putJson('/api/users/'.$target->getId(), ['password' => $this->newPassword]);
         self::assertResponseIsSuccessful();
 
         $this->assertLinkIsDead($link);
         $this->assertLinkIsDead($otherLink);
-        $this->assertPasswordIs($target, self::NEW_PASSWORD);
+        $this->assertPasswordIs($target, $this->newPassword);
     }
 
     /**
@@ -50,7 +56,7 @@ final class PasswordChangeRevokesResetLinksTest extends AbstractApiTestCase
         $admin = $this->createAndLoginAdmin(['email' => 'own-password@test.local']);
         $link = $this->issueResetLink($admin);
 
-        $this->putJson('/api/users/'.$admin->getId(), ['password' => self::NEW_PASSWORD]);
+        $this->putJson('/api/users/'.$admin->getId(), ['password' => $this->newPassword]);
         self::assertResponseIsSuccessful();
 
         $this->assertLinkIsDead($link);
@@ -63,7 +69,7 @@ final class PasswordChangeRevokesResetLinksTest extends AbstractApiTestCase
         $bystandersLink = $this->issueResetLink($bystander);
         $this->createAndLoginAdmin();
 
-        $this->putJson('/api/users/'.$target->getId(), ['password' => self::NEW_PASSWORD]);
+        $this->putJson('/api/users/'.$target->getId(), ['password' => $this->newPassword]);
         self::assertResponseIsSuccessful();
 
         $this->assertLinkWorks($bystandersLink);
@@ -101,11 +107,11 @@ final class PasswordChangeRevokesResetLinksTest extends AbstractApiTestCase
         $tester = new CommandTester((new Application(self::$kernel))->find('app:reset-user-password'));
         self::assertSame(Command::SUCCESS, $tester->execute([
             'email' => 'console@test.local',
-            'password' => self::NEW_PASSWORD,
+            'password' => $this->newPassword,
         ]));
 
         $this->assertLinkIsDead($link);
-        $this->assertPasswordIs($target, self::NEW_PASSWORD);
+        $this->assertPasswordIs($target, $this->newPassword);
     }
 
     public function testTheConsoleCommandRefusingAPasswordLeavesTheLinksAlone(): void
@@ -128,7 +134,7 @@ final class PasswordChangeRevokesResetLinksTest extends AbstractApiTestCase
 
         self::assertSame(Command::SUCCESS, $tester->execute([
             'email' => 'brand-new@test.local',
-            'password' => self::NEW_PASSWORD,
+            'password' => $this->newPassword,
         ]));
     }
 
@@ -139,14 +145,14 @@ final class PasswordChangeRevokesResetLinksTest extends AbstractApiTestCase
         $other = $this->issueResetLink($target);
 
         $this->postJson('/api/reset-password/reset/'.$used, [
-            'password' => self::NEW_PASSWORD,
-            'confirmPassword' => self::NEW_PASSWORD,
+            'password' => $this->newPassword,
+            'confirmPassword' => $this->newPassword,
         ]);
         self::assertResponseIsSuccessful();
 
         $this->assertLinkIsDead($used);
         $this->assertLinkIsDead($other);
-        $this->assertPasswordIs($target, self::NEW_PASSWORD);
+        $this->assertPasswordIs($target, $this->newPassword);
     }
 
     /** The conditional write is what stops a token read as valid being used twice. */
@@ -159,6 +165,12 @@ final class PasswordChangeRevokesResetLinksTest extends AbstractApiTestCase
 
         self::assertTrue($repository->claimToken($token));
         self::assertFalse($repository->claimToken($token));
+    }
+
+    /** Generated for each test, so no usable-looking password is committed. */
+    private static function randomPassword(): string
+    {
+        return 'Aa1!'.bin2hex(random_bytes(12));
     }
 
     private function issueResetLink(User $user): string
@@ -188,9 +200,10 @@ final class PasswordChangeRevokesResetLinksTest extends AbstractApiTestCase
         $this->getJson('/api/reset-password/validate/'.$link);
         self::assertResponseStatusCodeSame(400);
 
+        $password = self::randomPassword();
         $this->postJson('/api/reset-password/reset/'.$link, [
-            'password' => 'An0ther!Passw0rd-Strong',
-            'confirmPassword' => 'An0ther!Passw0rd-Strong',
+            'password' => $password,
+            'confirmPassword' => $password,
         ]);
         self::assertResponseStatusCodeSame(400);
     }
