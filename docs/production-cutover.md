@@ -308,13 +308,14 @@ Do this only after an automatic deployment has worked. Point the application's o
 [maintenance jobs](host-maintenance.md) at `$root/current`. The four daily clean-ups are required, but
 **do not schedule or run `app:cleanup-personal-data` before the owner has explicitly approved it**. Its
 first run deletes the whole backlog: every non-administrator account that has been unverified for more
-than 30 days **with its comics**, old audit rows, spent tokens and expired quarantined files. It has
-no dry run, and deployments never run it.
+than 30 days **with its comics**, old audit rows, spent tokens, expired quarantined files, abandoned
+partial uploads and file deletions already queued. It has no dry run, and deployments never run it.
 
 Show the owner these totals, taken just before asking. They contain no names or addresses:
 
 ```bash
-mariadb --defaults-file="$save/live.cnf" "$live_db" -e "SELECT COUNT(*) AS accounts, SUM(comics > 0) AS accounts_with_comics, SUM(comics) AS comics, MIN(created_at) AS oldest, MAX(created_at) AS newest FROM (SELECT u.id, u.created_at, COUNT(c.id) AS comics FROM \`user\` u LEFT JOIN comic c ON c.owner_id = u.id WHERE u.is_email_verified = 0 AND u.created_at < NOW() - INTERVAL 30 DAY AND u.roles NOT LIKE '%ROLE_ADMIN%' GROUP BY u.id, u.created_at) x"
+cutoff=$("$php" -r 'echo date("Y-m-d H:i:s", strtotime("-30 days"));') && [ -n "$cutoff" ] \
+  && mariadb --defaults-file="$save/live.cnf" "$live_db" -e "SELECT COUNT(*) AS accounts, SUM(comics > 0) AS accounts_with_comics, SUM(comics) AS comics, MIN(created_at) AS oldest, MAX(created_at) AS newest FROM (SELECT u.id, u.created_at, COUNT(c.id) AS comics FROM \`user\` u LEFT JOIN comic c ON c.owner_id = u.id WHERE u.is_email_verified = 0 AND u.created_at < '$cutoff' AND JSON_CONTAINS(u.roles, JSON_QUOTE('ROLE_ADMIN')) = 0 GROUP BY u.id, u.created_at) x"
 ```
 
 ## Recover
