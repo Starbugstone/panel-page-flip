@@ -78,6 +78,9 @@ try {
             }
             $tree[$name] = $hash;
         }
+        if ($tree === []) {
+            throw new RuntimeException('A directory holds no files.');
+        }
         $trees[] = $tree;
     }
 } catch (Throwable $error) {

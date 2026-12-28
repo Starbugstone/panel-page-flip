@@ -69,5 +69,7 @@ fi
 rm "$file"
 compare "$work/old" "$work/shared/uploads" && fail 'a missing file went unnoticed'
 compare "$work/shared/uploads" "$work/old" && fail 'an extra file went unnoticed'
+mkdir "$work/empty-1" "$work/empty-2"
+compare "$work/empty-1" "$work/empty-2" && fail 'two empty directories were verified'
 compare "$work/old" "$work/nowhere" && fail 'a missing directory was accepted'
 echo 'compare-trees: all checks passed'

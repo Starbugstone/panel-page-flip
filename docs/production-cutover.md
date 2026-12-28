@@ -89,11 +89,14 @@ wait_for_writers() {
 # Write --snapshot= before a directory in shared/backups, and only there.
 compare() { "$php" "$save/compare-trees.php" "$save/hashes" "$@"; }
 
+# An empty source is a wrong path or lost storage: never let --delete repeat it.
+has_files() { [ -n "$(find "$1" -type f -print -quit)" ] || { echo "STOP: no files in $1"; return 1; }; }
+
 # Make TO identical to FROM and prove it, reading only what changed. sync_files FROM TO
-sync_files() { rsync -a --delete "$1/" "$2/" && compare "$1" "$2"; }
+sync_files() { has_files "$1" && rsync -a --delete "$1/" "$2/" && compare "$1" "$2"; }
 
 # The same for damaged files: trusts nothing and reads everything again, which is slow.
-copy_files() { rsync -ac --delete "$1/" "$2/" && rm -f "$save/hashes" && compare "$1" "$2"; }
+copy_files() { has_files "$1" && rsync -ac --delete "$1/" "$2/" && rm -f "$save/hashes" && compare "$1" "$2"; }
 
 # Copy everything that changed since the first copy, then take and check a matching backup.
 final_copy() {
