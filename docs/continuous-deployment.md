@@ -144,6 +144,11 @@ Releases prepared by hooks that predate this keep a private `var/page-cache` unt
 pruned. After updating the hooks and deploying once, delete that directory from the older
 releases under `releases/`. [Page cache](page-derivatives.md#cache-and-invalidation).
 
+PHP can keep a cached copy of the previous release's `public/index.php` for as long as its
+process lives, because `opcache.revalidate_path` is off by default. That file therefore reads the
+`current` link itself and hands over to the release it names. Keep this check in every release:
+the outgoing one performs the handover.
+
 A release retains hashed frontend assets originally shipped by prior retained releases at
 their existing URLs. Older tabs and tabs using newer chunks after a rollback may need a reload.
 Keep migrations compatible with the previous release. `rollback RELEASE_ID` verifies an earlier
