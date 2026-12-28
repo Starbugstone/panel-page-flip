@@ -456,8 +456,10 @@ end_case
 begin_case 'backup reads a compiled-only installation without putting the password in arguments'
 make_app
 rm -f "$app/backend/.env.local"
-cat > "$app/backend/.env.local.php" <<'EOF'
-<?php return ['DATABASE_URL' => 'mysql://carol:c0mpiled%21@compiled.invalid:3308/compiled_db'];
+# Generated, so no usable-looking password is committed. %21 checks URL decoding.
+generated="generated$RANDOM$RANDOM"
+cat > "$app/backend/.env.local.php" <<EOF
+<?php return ['DATABASE_URL' => 'mysql://carol:$generated%21@compiled.invalid:3308/compiled_db'];
 EOF
 write_stub php <<EOF
 printf 'php args=%s\n' "\$*" >> "\$EVENTS"
@@ -466,9 +468,9 @@ EOF
 run_backup 2026-01-01_000000
 assert_succeeded
 assert_contains "$events" '-h compiled.invalid -P 3308 -u carol compiled_db'
-assert_contains "$events" 'pwd=c0mpiled!'
+assert_contains "$events" "pwd=$generated!"
 assert_lacks "$events" 'args=--single-transaction --routines --triggers -p'
-if grep -E '(php|mysqldump) args=' "$events" | sed 's/ pwd=.*//' | grep -F 'c0mpiled' >/dev/null; then
+if grep -E '(php|mysqldump) args=' "$events" | sed 's/ pwd=.*//' | grep -F "$generated" >/dev/null; then
   fail "The password reached a process argument: $(cat "$events")"
 fi
 end_case
