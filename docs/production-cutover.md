@@ -351,7 +351,8 @@ take hours on a slow disk. It is for damage only, never for a move that is merel
    previous=$(readlink -f "$root/current"); freeze "$previous/public" "$save/htaccess.new"
    ```
 
-   Then switch, and in place of step 4 run the [`deploy retry` block](#restore-damaged-data). The old
+   Then switch, and in place of step 4 run the [`deploy retry` block](#restore-damaged-data)
+   with `limit=20m` instead of `limit=4h`. The old
    site also answers 503, so confirm the new document root in cPanel first. If the health check
    fails because the change came late, run the block again.
 
@@ -496,4 +497,4 @@ restore the cron jobs and run `control enable`.
 
 Keep the old site and `$save` until at least one automatic deployment has worked and an
 independent backup includes the new location. Then delete `$save/live.cnf`, `$save/restore.cnf` and
-every `$save/frozen-*`, which hold all accounts and comics, and archive or remove the old directory.
+every `$save/frozen-*` and `$root/shared/backups/*.bad`, which hold all accounts and comics, and archive or remove the old directory.
