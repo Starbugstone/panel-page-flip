@@ -36,16 +36,22 @@ mkdir -p "$save"
 control() { "$php" "$root/control/deploy.php" "$root/control/config.json" "$@"; }
 
 # The same for a deployment. It ignores Ctrl+C and is stopped after $limit, 20 minutes unless set,
-# so that it cannot block the way back. If it had already opened the new release, `current` is put back.
+# so that it cannot block the way back. If it had already opened a release that it did not finish
+# checking, `current` is put back. Once recorded as successful, a release stays.
 deploy() (
   trap '' INT
   before=$(readlink "$root/current") || exit 1
   timeout --kill-after=30s "${limit:-20m}" "$php" "$root/control/deploy.php" "$root/control/config.json" "$@" && exit 0
   status=$?
-  if [ "$(readlink "$root/current")" != "$before" ]; then
-    rm -f "$root/current.back" && ln -s "$before" "$root/current.back" && mv -T "$root/current.back" "$root/current" \
-      && echo "the unfinished release was closed again" || echo "STOP: current is not $before"
+  now=$(readlink "$root/current")
+  [ "$now" != "$before" ] || exit "$status"
+  recorded=$("$php" -r '$a = json_decode(file_get_contents($argv[1]), true)["attempt"]; echo $a["status"], " ", $a["id"];' "$root/state/state.json")
+  if [ "$recorded" = "success ${now##*/}" ]; then
+    echo "deployed; only the tidying up was interrupted"; exit 0
   fi
+  [ -d "$before/public" ] && rm -f "$root/current.back" && ln -s "$before" "$root/current.back" \
+    && mv -T "$root/current.back" "$root/current" && echo "the unfinished release was closed again" \
+    || echo "STOP: an unfinished release is open"
   exit "$status"
 )
 
@@ -453,7 +459,8 @@ application's cron jobs in cPanel. Then, on the new site:
 ```bash
 snapshot=REPLACE
 previous=$(readlink -f "$root/current")
-[ -f "$save/compare-trees.php" ] && control disable && freeze "$previous/public" "$save/htaccess.new" && wait_for_writers \
+[ -f "$save/compare-trees.php" ] && has_files "$snapshot/uploads" && [ -d "$snapshot/quarantine" ] \
+  && control disable && freeze "$previous/public" "$save/htaccess.new" && wait_for_writers \
   && restore_database "$save/live.cnf" "$live_db" "$snapshot" \
   && copy_files "$snapshot/uploads" "$root/shared/uploads" \
   && rsync -ac --delete "$snapshot/quarantine/" "$root/shared/quarantine/" \
