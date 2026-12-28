@@ -35,6 +35,20 @@ sleep 1; backup
 compare "$work/old" "$work/shared/uploads" --snapshot="$snapshot/uploads" || fail "second snapshot: $(cat "$work/out")"
 reads 0
 
+# A file that has left every verified snapshot proves nothing, even if a new file gets its inode
+# number, name, size and mtime. Filesystems do that at will, so the cache is edited to simulate it.
+name='uploads/comics/1/comic 5.cbz'
+fake="$work/shared/backups/20990101000000-aaaaaaaa"
+gone=$(stat -c %i "$snapshot/$name"); touch -r "$snapshot/$name" "$work/stamp"
+rm "$first/$name" "$snapshot/$name"
+mkdir "$fake"; cp -al "$snapshot/uploads" "$fake/"
+head -c 200000 /dev/urandom > "$fake/$name"; touch -r "$work/stamp" "$fake/$name"
+sed -i "s/:$gone:/:$(stat -c %i "$fake/$name"):/" "$work/cache"
+compare "$work/old" --snapshot="$fake/uploads" && fail 'a recycled inode was trusted'
+reads 1
+rm -r "$fake"
+cp -p "$work/old/comics/1/comic 5.cbz" "$snapshot/$name"
+
 # Same size and mtime, other content: rsync would miss this one.
 file="$work/shared/uploads/comics/1/comic 3.cbz"
 touch -r "$file" "$work/stamp"

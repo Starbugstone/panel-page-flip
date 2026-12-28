@@ -35,8 +35,19 @@ reviewed=REPLACE                 # full ID of the reviewed commit this runbook w
 mkdir -p "$save"
 control() { "$php" "$root/control/deploy.php" "$root/control/config.json" "$@"; }
 
-# The same for a deployment, stopped after 20 minutes so that it cannot block the way back.
-deploy() { timeout --kill-after=30s 20m "$php" "$root/control/deploy.php" "$root/control/config.json" "$@"; }
+# The same for a deployment. It ignores Ctrl+C and is stopped after 20 minutes, so that it cannot
+# block the way back. If it had already opened the new release, `current` is put back.
+deploy() (
+  trap '' INT
+  before=$(readlink "$root/current") || exit 1
+  timeout --kill-after=30s 20m "$php" "$root/control/deploy.php" "$root/control/config.json" "$@" && exit 0
+  status=$?
+  if [ "$(readlink "$root/current")" != "$before" ]; then
+    rm -f "$root/current.back" && ln -s "$before" "$root/current.back" && mv -T "$root/current.back" "$root/current" \
+      && echo "the unfinished release was closed again" || echo "STOP: current is not $before"
+  fi
+  exit "$status"
+)
 
 # Row count of every table. Fails instead of printing a partial list.
 counts() {
@@ -221,9 +232,10 @@ missing_files() {
    ```bash
    partial=$(ls -d "$root"/shared/backups/.partial-*); snapshot=${partial/.partial-/}
    [ -d "$partial" ] && [ ! -e "$partial/client.cnf" ] && tail -1 "$partial/database.sql" | grep 'Dump completed' \
+     && has_files "$root/shared/uploads" \
      && rsync -a --delete "$root/shared/uploads/" "$partial/uploads/" \
      && rsync -a --delete "$root/shared/quarantine/" "$partial/quarantine/" \
-     && compare "$root/shared/uploads" --snapshot="$partial/uploads" && mv "$partial" "$snapshot" && echo "snapshot finished"
+     && mv "$partial" "$snapshot" && echo "snapshot finished"
    ```
 
    Its database dump is older than its files. It is good for the restore test and for sharing files
@@ -237,7 +249,8 @@ missing_files() {
    ```
 
    It must print `files verified` twice. If the second one stops only because comics were uploaded or
-   deleted since the backup, continue: step 7 takes a new backup and checks it.
+   deleted since the backup, continue: step 7 takes a new backup and checks it. For any other
+   difference, run `mv "$snapshot" "$snapshot.bad"`, so that no backup reuses it, and investigate.
 
 6. **Test the restore.** Create an empty database and user in cPanel for this only. Put that user's
    credentials in `$save/restore.cnf`, and the live site's own database user in `$save/live.cnf`,
@@ -287,8 +300,8 @@ Count from the freeze. These are the moments to decide, not promises of when the
 | `frozen snapshot saved` | 15 minutes | abandon, as described in step 2: under a minute |
 | A healthy first release | 40 minutes | [go back](#go-back-to-the-old-site): usually about 10 minutes |
 
-`deploy` stops itself after 20 minutes. To stop one earlier, press Ctrl+C in its terminal, once, and
-wait for the prompt. `control status` must then answer before you go back.
+`deploy` stops itself after 20 minutes; let it. If its terminal is lost, wait until `control disable`
+no longer reports a lock before you go back.
 
 A [full restore of damaged files](#restore-damaged-data) reads the whole library several times and can
 take hours on a slow disk. It is for damage only, never for a move that is merely late.
@@ -462,9 +475,15 @@ deploy retry && [ "$(readlink -f "$root/current")" != "$previous" ] \
   && echo "restored release is live" && missing_files
 ```
 
-Without `restored release is live`, the site is still frozen. If it was waiting for push CI, get
-`main` green and run this second block again. Check the site, then restore the cron jobs and run
-`control enable`.
+Without `restored release is live`, the site should still be frozen. Run `wait_for_writers` to prove
+it. If it reports another answer than 503, as it can after a lost terminal, freeze the open release:
+
+```bash
+freeze "$(readlink -f "$root/current")/public" "$save/htaccess.new" && wait_for_writers
+```
+
+If it was waiting for push CI, get `main` green. Then run the second block again. Check the site, then
+restore the cron jobs and run `control enable`.
 
 ## Clean up
 
