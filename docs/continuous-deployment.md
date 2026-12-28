@@ -5,6 +5,7 @@ successful **push** run of [Validate Application](../.github/workflows/build-fro
 The host verifies the repository, workflow, branch, event and SHA. A pull request, a manual CI
 run or a passing run for the same SHA on the other branch cannot authorize deployment.
 [Controller provenance](../scripts/o2switch/README.md).
+Moving the existing production site: [cutover runbook](production-cutover.md).
 
 | Target | Branch | Public URL | Example deployment root |
 |---|---|---|---|
