@@ -129,10 +129,17 @@ missing_files() {
    by hand, such as a PHP handler, will not be in the new releases: move it to the domain's settings,
    or to `main`, first.
 
-   In cPanel, the production domain must use the same PHP version, handler and OPcache settings as
-   staging, which already switches releases correctly. A persistent PHP-FPM pool with the default
-   `opcache.revalidate_path=0` can keep serving the previous release through the `current` link.
-   The deployment then times out and restores the old code.
+   The web server's PHP must behave as on staging, which already switches releases correctly. The
+   command line and `.user.ini` do not show this, because the web handler may ignore them. Put this in
+   a randomly named `.php` file in each document root, open both in a browser, then delete them:
+
+   ```php
+   <?php header('Content-Type: text/plain'); header('Cache-Control: no-store'); echo PHP_VERSION, ' ', PHP_SAPI, "\n"; foreach (['opcache.enable', 'opcache.revalidate_path', 'opcache.validate_timestamps', 'opcache.revalidate_freq', 'realpath_cache_ttl'] as $k) echo $k, '=', var_export(ini_get($k), true), "\n";
+   ```
+
+   Stop if the values differ. A persistent PHP pool with `opcache.revalidate_path=0` can keep serving
+   the previous release through the `current` link; the deployment then times out and restores the old
+   code. Equal values are not proof: the first automatic deployment is.
 
 3. **Environment.** Start from the live site's own file. Never copy staging's.
 
@@ -289,20 +296,26 @@ control enable
 printf '* * * * * /bin/bash %s/control/run.sh %s poll\n' "$root" "$php"
 ```
 
-Add the printed line to cPanel cron. Point the application's own
-[maintenance jobs](host-maintenance.md) at `$root/current`. The four daily clean-ups are required.
-
-If the clean-ups have never run on this site, the first `app:cleanup-personal-data` deletes the whole
-backlog, including every unverified account older than 30 days **with its comics**. It has no dry
-run. List those accounts first and have the owner confirm:
-
-```bash
-mariadb --defaults-file="$save/live.cnf" "$live_db" -e 'SELECT u.id, u.created_at, u.roles, COUNT(c.id) AS comics FROM `user` u LEFT JOIN comic c ON c.owner_id = u.id WHERE u.is_email_verified = 0 AND u.created_at < NOW() - INTERVAL 30 DAY GROUP BY u.id'
-```
+Add only the printed line to cPanel cron for now.
 
 Then merge one small, reviewed change to `main`, such as a dependency patch. Without touching the
 host, `X-Release-Id` should change to the new commit a few minutes after its push CI passes, and
 `control status` should show `success`. The move is finished only once this has worked.
+
+## Schedule the clean-ups
+
+Do this only after an automatic deployment has worked. Point the application's own
+[maintenance jobs](host-maintenance.md) at `$root/current`. The four daily clean-ups are required, but
+**do not schedule or run `app:cleanup-personal-data` before the owner has explicitly approved it**. Its
+first run deletes the whole backlog: every non-administrator account that has been unverified for more
+than 30 days **with its comics**, old audit rows, spent tokens and expired quarantined files. It has
+no dry run, and deployments never run it.
+
+Show the owner these totals, taken just before asking. They contain no names or addresses:
+
+```bash
+mariadb --defaults-file="$save/live.cnf" "$live_db" -e "SELECT COUNT(*) AS accounts, SUM(comics > 0) AS accounts_with_comics, SUM(comics) AS comics, MIN(created_at) AS oldest, MAX(created_at) AS newest FROM (SELECT u.id, u.created_at, COUNT(c.id) AS comics FROM \`user\` u LEFT JOIN comic c ON c.owner_id = u.id WHERE u.is_email_verified = 0 AND u.created_at < NOW() - INTERVAL 30 DAY AND u.roles NOT LIKE '%ROLE_ADMIN%' GROUP BY u.id, u.created_at) x"
+```
 
 ## Recover
 
