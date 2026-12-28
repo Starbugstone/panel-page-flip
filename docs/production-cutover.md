@@ -246,15 +246,18 @@ missing_files() {
    `$root/current/public`. Keep the domain's PHP version. Wait until `curl -s "$site/"` shows
    “Awaiting first deployment”; deploying earlier fails the health check.
 
-   **If this is a second attempt**, `$root/current` is the release from the first one, not the
-   placeholder. Before switching the document root, freeze it:
+   **If this is a second attempt**, check which release `$root/current` is. If
+   `$root/current/public/.htaccess` does not exist, it is still the placeholder: continue as above, but
+   run `control retry` in step 4. If it exists, it is the release from the first attempt. Before
+   switching the document root, freeze it:
 
    ```bash
    previous=$(readlink -f "$root/current"); freeze "$previous/public" "$save/htaccess.new"
    ```
 
-   Then switch, wait until the site answers 503, and in place of step 4 run the
-   [`control retry` block](#restore-damaged-data).
+   Then switch, and in place of step 4 run the [`control retry` block](#restore-damaged-data). The old
+   site also answers 503, so confirm the new document root in cPanel first. If the health check
+   fails because the change came late, run the block again.
 
 4. **Deploy once by hand.**
 
