@@ -14,7 +14,10 @@ Validate Application must be green.
 
 ## Paths and helpers
 
-Run everything in one Bash shell as the cPanel account. Replace the paths with the real ones.
+Run everything in one Bash shell as the cPanel account. Replace the paths with the real ones. If
+you open a new shell, run this block again. The helpers print a success message, such as
+“files verified”. **If one is missing, stop there.**
+
 `old` is the backend directory of the current site, whose `public/` is the document root.
 
 ```bash
@@ -27,8 +30,61 @@ checkout=/home/ACCOUNT/repositories/panel-page-flip-production
 php=/ABSOLUTE/PATH/TO/php        # same PHP version as the domain
 save=/home/ACCOUNT/cutover-backup
 site=https://comics.starbugstone.com
+live_db=REPLACE                  # the production database
 mkdir -p "$save"
 control() { "$php" "$root/control/deploy.php" "$root/control/config.json" "$@"; }
+
+# Row count of every table. Fails instead of printing a partial list.
+counts() {
+  local table tables n
+  tables=$(mariadb --defaults-file="$1" -N "$2" -e 'SHOW TABLES') && [ -n "$tables" ] || return 1
+  for table in $tables; do
+    n=$(mariadb --defaults-file="$1" -N "$2" -e "SELECT COUNT(*) FROM \`$table\`") || return 1
+    echo "$table $n"
+  done
+}
+
+# Take a new database and upload snapshot, and set $snapshot to it.
+take_backup() {
+  local before; before=$(ls "$root/shared/backups" 2>/dev/null | grep '^2' | tail -1)
+  "$php" "$root/control/panel-runtime.php" "$staging/current" "$root/shared" || return 1
+  snapshot=$root/shared/backups/$(ls "$root/shared/backups" | grep '^2' | tail -1)
+  [ "$snapshot" != "$root/shared/backups/$before" ] && tail -1 "$snapshot/database.sql" | grep 'Dump completed'
+}
+
+# Replace the contents of a database with a snapshot's. restore_database CNF DATABASE SNAPSHOT
+restore_database() {
+  local drops
+  tail -1 "$3/database.sql" | grep -q 'Dump completed' || return 1
+  drops=$(mariadb --defaults-file="$1" -N "$2" -e "SELECT CONCAT('DROP TABLE \`', TABLE_NAME, '\`;') FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()") || return 1
+  mariadb --defaults-file="$1" "$2" -e "SET FOREIGN_KEY_CHECKS = 0; $drops" \
+    && mariadb --defaults-file="$1" "$2" < "$3/database.sql" && echo "database restored"
+}
+
+# Answer 503 to everything. freeze PUBLIC_DIRECTORY SAVED_HTACCESS
+freeze() {
+  [ -e "$2" ] || cp -p "$1/.htaccess" "$2" || return 1
+  { printf 'RewriteEngine On\nRewriteRule ^ - [R=503,L]\n'; cat "$2"; } > "$2.freeze" && cp "$2.freeze" "$1/.htaccess"
+}
+
+# Wait until the application has had no database connection for a minute. Requests and jobs that
+# started before a freeze keep running; a Dropbox sync can take many minutes.
+wait_for_writers() {
+  local quiet=0 n
+  while [ "$quiet" -lt 12 ]; do
+    n=$(mariadb --defaults-file="$save/live.cnf" -N -e "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE USER = SUBSTRING_INDEX(USER(), '@', 1) AND ID <> CONNECTION_ID()") || return 1
+    if [ "$n" = 0 ]; then quiet=$((quiet + 1)); else quiet=0; echo "$n connection(s) still open"; fi
+    sleep 5
+  done
+  echo "no writers left"
+}
+
+# Make TO identical to FROM and prove it. copy_files FROM TO
+copy_files() {
+  rsync -a --delete "$1/" "$2/" \
+    && (cd "$1" && find . -type f -print0 | sort -z | xargs -0 -r sha256sum) > "$save/uploads.sha256" \
+    && (cd "$2" && sha256sum --quiet -c "$save/uploads.sha256") && echo "files verified"
+}
 ```
 
 ## Prepare (no effect on the live site)
@@ -38,9 +94,9 @@ control() { "$php" "$root/control/deploy.php" "$root/control/config.json" "$@"; 
    Configuration is preserved, and polling stays off.
 
    ```bash
-   git -C "$checkout" switch main && git -C "$checkout" pull --ff-only
-   bash "$checkout/scripts/o2switch/install-production.sh" "$root" "$php"
-   control status    # "enabled": false
+   git -C "$checkout" switch main && git -C "$checkout" pull --ff-only \
+     && bash "$checkout/scripts/o2switch/install-production.sh" "$root" "$php" \
+     && control status    # "enabled": false
    ```
 
 2. **Private configuration.** In `$root/control/config.json`, `php_bin`, `composer_bin`,
@@ -51,8 +107,12 @@ control() { "$php" "$root/control/deploy.php" "$root/control/config.json" "$@"; 
    control check     # must end with "passed"
    read -r composer node_dir < <("$php" -r '$c = json_decode(file_get_contents($argv[1]), true); echo $c["composer_bin"], " ", $c["node_bin_dir"], "\n";' "$root/control/config.json")
    "$php" -v; "$php" "$composer" --version; "$node_dir/node" --version
-   command -v mariadb-dump rsync flock timeout
+   for tool in mariadb mariadb-dump rsync flock timeout; do command -v "$tool" || echo "MISSING: $tool"; done
+   diff "$old/public/.htaccess" "$checkout/backend/public/.htaccess"
    ```
+
+   The `diff` may show only comments. A line added by cPanel or by hand, such as a PHP handler, will
+   not be in the new releases: move it to the domain's settings, or to `main`, first.
 
    In cPanel, the production domain must use the same PHP version, handler and OPcache settings as
    staging, which already switches releases correctly. A persistent PHP-FPM pool with the default
@@ -62,11 +122,15 @@ control() { "$php" "$root/control/deploy.php" "$root/control/config.json" "$@"; 
 3. **Environment.** Start from the live site's own file. Never copy staging's.
 
    ```bash
-   [ ! -e "$old/.env.local.php" ] || echo "STOP: the live site reads .env.local.php, not .env.local"
-   install -m 600 "$old/.env.local" "$root/shared/.env.local"
+   if [ -e "$old/.env.local.php" ] || [ -e "$old/.env.prod.local" ]; then
+     echo "STOP: the live site does not read only .env.local"
+   else
+     install -m 600 "$old/.env.local" "$root/shared/.env.local" && echo "settings copied"
+   fi
    ```
 
-   If it stops, recreate `shared/.env.local` from the values in `.env.local.php`. Then edit only
+   If it stops, write `shared/.env.local` by hand. `.env.local.php` replaces every other file;
+   otherwise, values in `.env.prod.local` override those in `.env.local`. Then edit only
    these settings:
 
    | Setting | Value |
@@ -101,14 +165,15 @@ control() { "$php" "$root/control/deploy.php" "$root/control/config.json" "$@"; 
    writes only to `$root/shared/backups/` and prints no secrets.
 
    ```bash
-   "$php" "$root/control/panel-runtime.php" "$staging/current" "$root/shared"
+   take_backup
    ```
 
-   It must print `Private database and upload backup saved.` Fix any reported setting now, not
+   It must print `Private database and upload backup saved.` and `-- Dump completed`. Fix any reported setting now, not
    during the freeze.
 
 6. **Test the restore.** Create an empty database and user in cPanel for this only. Put that user's
-   credentials in `$save/restore.cnf` and the live ones in `$save/live.cnf`, both mode `600`:
+   credentials in `$save/restore.cnf`, and the live site's own database user in `$save/live.cnf`,
+   both mode `600`:
 
    ```ini
    [client]
@@ -119,11 +184,11 @@ control() { "$php" "$root/control/deploy.php" "$root/control/config.json" "$@"; 
    ```
 
    ```bash
-   live_db=REPLACE; test_db=REPLACE
-   snapshot=$(ls -d "$root"/shared/backups/2* | tail -1)
-   counts() { mariadb --defaults-file="$1" -N "$2" -e 'SHOW TABLES' | while read -r t; do printf '%s %s\n' "$t" "$(mariadb --defaults-file="$1" -N "$2" -e "SELECT COUNT(*) FROM \`$t\`" </dev/null)"; done; }
-   mariadb --defaults-file="$save/restore.cnf" "$test_db" < "$snapshot/database.sql"
-   diff <(counts "$save/live.cnf" "$live_db") <(counts "$save/restore.cnf" "$test_db") && echo "restore matches"
+   test_db=REPLACE
+   restore_database "$save/restore.cnf" "$test_db" "$snapshot" \
+     && counts "$save/live.cnf" "$live_db" > "$save/live.counts" \
+     && counts "$save/restore.cnf" "$test_db" > "$save/restored.counts" \
+     && diff "$save/live.counts" "$save/restored.counts" && echo "restore matches"
    diff -rq "$old/public/uploads" "$snapshot/uploads" && echo "files match"
    ```
 
@@ -139,32 +204,26 @@ control() { "$php" "$root/control/deploy.php" "$root/control/config.json" "$@"; 
 1. **Freeze.** Disable any cron job that uses the old site, then put it in maintenance:
 
    ```bash
-   cp -p "$old/public/.htaccess" "$save/htaccess.before"
-   { printf 'RewriteEngine On\nRewriteRule ^ - [R=503,L]\n'; cat "$save/htaccess.before"; } > "$save/htaccess.freeze"
-   cp "$save/htaccess.freeze" "$old/public/.htaccess"
+   freeze "$old/public" "$save/htaccess.old"
    curl -s -o /dev/null -w '%{http_code}\n' "$site/api/me"    # 503
+   wait_for_writers    # must end with "no writers left"
    ```
-
-   Wait a minute for running requests and imports to finish.
 
 2. **Final copy and matching backup.** Both describe the same frozen moment.
 
    ```bash
-   rsync -a --delete "$old/public/uploads/" "$root/shared/uploads/"
-   [ ! -d "$old/var/quarantine" ] || rsync -a --delete "$old/var/quarantine/" "$root/shared/quarantine/"
-   [ ! -d "$old/var/log" ] || rsync -a "$old/var/log/" "$root/shared/log/"
-   (cd "$old/public/uploads" && find . -type f -print0 | sort -z | xargs -0 -r sha256sum) > "$save/uploads.sha256"
-   (cd "$root/shared/uploads" && sha256sum --quiet -c "$save/uploads.sha256") && echo "files verified"
-   "$php" "$root/control/panel-runtime.php" "$staging/current" "$root/shared"
-   cp -al "$(ls -d "$root"/shared/backups/2* | tail -1)" "$save/frozen"
-   tail -1 "$save/frozen/database.sql"    # "-- Dump completed"
+   copy_files "$old/public/uploads" "$root/shared/uploads" \
+     && { [ ! -d "$old/var/quarantine" ] || rsync -a --delete "$old/var/quarantine/" "$root/shared/quarantine/"; } \
+     && { [ ! -d "$old/var/log" ] || rsync -a "$old/var/log/" "$root/shared/log/"; } \
+     && take_backup && frozen=$save/frozen-${snapshot##*/} && cp -al "$snapshot" "$frozen" \
+     && echo "frozen snapshot saved: $frozen"
    ```
 
-   `$save/frozen` keeps this snapshot after deployments prune their own.
+   This copy stays after deployments prune their own. Note its name.
 
 3. **Switch the document root** of `comics.starbugstone.com` in cPanel to
-   `$root/current/public`. Keep the domain's PHP version. The site shows “Awaiting first
-   deployment” until the next step finishes.
+   `$root/current/public`. Keep the domain's PHP version. Wait until `curl -s "$site/"` shows
+   “Awaiting first deployment”; deploying earlier fails the health check.
 
 4. **Deploy once by hand.**
 
@@ -199,6 +258,14 @@ printf '* * * * * /bin/bash %s/control/run.sh %s poll\n' "$root" "$php"
 Add the printed line to cPanel cron. Point the application's own
 [maintenance jobs](host-maintenance.md) at `$root/current`. The four daily clean-ups are required.
 
+If the clean-ups have never run on this site, the first `app:cleanup-personal-data` deletes the whole
+backlog, including every unverified account older than 30 days **with its comics**. It has no dry
+run. List those accounts first and have the owner confirm:
+
+```bash
+mariadb --defaults-file="$save/live.cnf" "$live_db" -e 'SELECT u.id, u.created_at, u.roles, COUNT(c.id) AS comics FROM `user` u LEFT JOIN comic c ON c.owner_id = u.id WHERE u.is_email_verified = 0 AND u.created_at < NOW() - INTERVAL 30 DAY GROUP BY u.id'
+```
+
 Then merge one small, reviewed change to `main`, such as a dependency patch. Without touching the
 host, `X-Release-Id` should change to the new commit a few minutes after its push CI passes, and
 `control status` should show `success`. The move is finished only once this has worked.
@@ -218,18 +285,45 @@ The old code works with the migrated database. The release that introduces this 
 migration, which only removes email addresses from stored share-owner names. Later releases may
 differ: check their migrations first.
 
+1. Remove the poller and the application's cron jobs in cPanel, then run `control disable`. If it says
+   another command holds the lock, wait for that deployment to finish and run it again.
+
+2. Set the document root back to `$old/public`. The old site is still frozen from the cut-over, so
+   this stops all writes. Then copy back the comics uploaded since the move. Do not do this if
+   `$root/shared/uploads` is damaged.
+
+   ```bash
+   curl -s -o /dev/null -w '%{http_code}\n' "$site/api/me"    # 503
+   wait_for_writers && take_backup && copy_files "$root/shared/uploads" "$old/public/uploads"
+   ```
+
+3. Only after `files verified`, open the old site, re-enable its cron jobs, and check sign-in and
+   reading:
+
+   ```bash
+   cp -p "$save/htaccess.old" "$old/public/.htaccess" && rm "$save/htaccess.old"
+   ```
+
+### Restore damaged data
+
+Always restore the database **and** the files from the same snapshot. Restoring only one leaves
+comics without files or files without comics. Everything written after that snapshot is lost. Use
+the frozen copy, or a newer one in `$root/shared/backups/`.
+
+Remove the poller and the application's cron jobs in cPanel. Then, on the new site:
+
 ```bash
-control disable
-rsync -a --delete "$root/shared/uploads/" "$old/public/uploads/"
-cp -p "$save/htaccess.before" "$old/public/.htaccess"
+snapshot=REPLACE
+damaged=$(readlink -f "$root/current")
+control disable && freeze "$damaged/public" "$save/htaccess.new" && wait_for_writers \
+  && restore_database "$save/live.cnf" "$live_db" "$snapshot" \
+  && rsync -a --delete "$snapshot/uploads/" "$root/shared/uploads/" \
+  && rsync -a --delete "$snapshot/quarantine/" "$root/shared/quarantine/" \
+  && control retry && cp -p "$save/htaccess.new" "$damaged/public/.htaccess" && rm "$save/htaccess.new"
 ```
 
-Set the document root back to `$old/public`, re-enable its cron jobs and check sign-in and reading.
-The `rsync` keeps comics uploaded since the move. Run it only if `$root/shared/uploads` is intact.
-
-**Data is damaged:** freeze writes first, then restore the database **and** files from the same
-snapshot, `$save/frozen` or one in `$root/shared/backups/`. Restoring only one leaves comics without
-files or files without comics. Everything written after that snapshot is lost.
+`control retry` applies any migration newer than the snapshot and opens the site as a new release.
+If it fails, the site stays frozen. Check the site, then restore the cron jobs and `control enable`.
 
 ## Clean up
 

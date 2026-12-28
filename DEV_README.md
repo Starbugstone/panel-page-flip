@@ -114,7 +114,7 @@ lives in [`docs/`](docs/):
 - **ComicFormatsCheckCommand**: Reports which source formats this host can actually serve, and exits non-zero when an enabled one is unserviceable (`app:comic-formats:check`)
 - **PruneComicPagesCommand**: Drops generated page derivatives from the cache (`app:comic-pages:prune`)
 - **BackfillComicFileSizeCommand**: Fills `Comic.fileSize` for comics uploaded before quotas existed (`app:backfill-comic-file-size`)
-- **MigrateDropboxTokensCommand**: Re-encrypts legacy plaintext Dropbox tokens under `APP_DATA_KEY` (`app:migrate-dropbox-tokens`)
+- **MigrateDropboxTokensCommand**: Encrypts Dropbox tokens still stored as plaintext under `APP_DATA_KEY` (`app:migrate-dropbox-tokens`)
 - **ResetUserPasswordCommand**: Sets an account's password from the console after applying the shared password policy (`app:reset-user-password`)
 - **TestEmailVerificationCommand**: Exercises the email-verification flow (`app:test-email-verification`)
 - **TestMailCommand**: Sends one test message through the configured mailer (`app:test-mail`)
