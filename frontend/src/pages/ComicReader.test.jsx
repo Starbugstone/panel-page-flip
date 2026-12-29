@@ -1114,7 +1114,7 @@ describe("ComicReader", () => {
       expect(surface()).toHaveAttribute("data-page-zoomed", "true");
       expect(nextArtwork.style.transform).toContain("scale(1.75)");
       // 800 tall at 1.75x in a 400 viewport: the top of the page, not the middle.
-      expect(nextArtwork.style.transform).toContain("translate3d(0px, 500px, 0)");
+      expect(nextArtwork.style.transform).toContain("translate3d(0px, 500px, 0px)");
       expect(screen.getByRole("button", { name: "Right edge: next page" })).toBeVisible();
     });
 
@@ -1128,8 +1128,8 @@ describe("ComicReader", () => {
       const beforeWheel = artwork.style.transform;
       fireEvent.wheel(element, { deltaY: 120 });
 
-      expect(beforeWheel).toContain("translate3d(0px, 400px, 0)");
-      expect(artwork.style.transform).toContain("translate3d(0px, 280px, 0)");
+      expect(beforeWheel).toContain("translate3d(0px, 400px, 0px)");
+      expect(artwork.style.transform).toContain("translate3d(0px, 280px, 0px)");
       expect(artwork.style.transform).toContain("scale(2)");
     });
 

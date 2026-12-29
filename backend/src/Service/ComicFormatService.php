@@ -110,10 +110,10 @@ final class ComicFormatService
                 // being unavailable is a broken installation, not a choice an
                 // administrator made; the archive formats are optional extras.
                 'essential' => in_array($type, self::ESSENTIAL, true),
-                'requirements' => self::REQUIREMENTS[$type->value] ?? [],
+                'requirements' => self::REQUIREMENTS[$type->value],
                 'hint' => $needsExternalTool && !$canShellOut
                     ? self::NO_SUBPROCESS_HINT
-                    : (self::INSTALL_HINTS[$type->value] ?? ''),
+                    : self::INSTALL_HINTS[$type->value],
                 'note' => $type === ComicSourceType::PDF && !$hasPoppler ? self::POPPLER_UPGRADE_NOTE : '',
             ];
         }

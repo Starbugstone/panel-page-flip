@@ -60,7 +60,7 @@ class ComicService
             throw new ComicUploadRejectedException(sprintf('%s uploads are not enabled by the administrator.', strtoupper($sourceType->value)));
         }
 
-        $incomingSize = (int) ($file->getSize() ?? filesize($file->getPathname()) ?: 0);
+        $incomingSize = (int) $file->getSize();
         if ($incomingSize <= 0) {
             throw new ComicUploadRejectedException('Uploaded file is empty.');
         }

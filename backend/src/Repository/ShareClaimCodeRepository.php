@@ -220,9 +220,8 @@ class ShareClaimCodeRepository extends ServiceEntityRepository
                 ->setParameter('filterTimesUsedMax', $uses[1]);
         }
 
-        $statuses = array_key_exists((string) ($filters['status'] ?? null), self::ADMIN_STATUS_LABELS)
-            ? [(string) $filters['status']]
-            : null;
+        $status = (string) ($filters['status'] ?? null);
+        $statuses = array_key_exists($status, self::ADMIN_STATUS_LABELS) ? [$status] : null;
         $columnStatuses = ColumnFilter::matchLabels(
             $qb,
             $filters['columnStatus'] ?? null,
